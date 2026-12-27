@@ -71,21 +71,21 @@ $allVaultFiles = New-Object 'System.Collections.Generic.List[System.IO.FileInfo]
 $mdFiles = New-Object 'System.Collections.Generic.List[System.IO.FileInfo]'
 $largeFiles = New-Object 'System.Collections.Generic.List[System.IO.FileInfo]'
 
-$stack = New-Object 'System.Collections.Generic.Stack[object]'
-$stack.Push([PSCustomObject]@{
-    Dir        = New-Object System.IO.DirectoryInfo $vaultRoot
-    InObsidian = $false
-    IsRoot     = $true
-})
+$dirStack = New-Object 'System.Collections.Generic.Stack[System.IO.DirectoryInfo]'
+$obsStack = New-Object 'System.Collections.Generic.Stack[bool]'
+$dirStack.Push((New-Object System.IO.DirectoryInfo $vaultRoot))
+$obsStack.Push($false)
+$isRoot = $true
 
-while ($stack.Count -gt 0) {
-    $cur = $stack.Pop()
+while ($dirStack.Count -gt 0) {
+    $curDir = $dirStack.Pop()
+    $inObsidian = $obsStack.Pop()
     try {
-        foreach ($f in $cur.Dir.EnumerateFiles()) {
+        foreach ($f in $curDir.EnumerateFiles()) {
             if ($f.Length -gt $limitBytes) {
                 $largeFiles.Add($f)
             }
-            if ($cur.InObsidian) {
+            if ($inObsidian) {
                 if ($f.Extension -ieq '.json') {
                     $obsidianJsonFiles.Add($f)
                 }
@@ -100,19 +100,17 @@ while ($stack.Count -gt 0) {
         # Skip unreadable directories/files
     }
     try {
-        foreach ($sub in $cur.Dir.EnumerateDirectories()) {
-            if ($cur.IsRoot -and ($sub.Name -ieq '.git' -or $sub.Name -ieq '.trash')) {
+        foreach ($sub in $curDir.EnumerateDirectories()) {
+            if ($isRoot -and ($sub.Name -ieq '.git' -or $sub.Name -ieq '.trash')) {
                 continue
             }
-            $stack.Push([PSCustomObject]@{
-                Dir        = $sub
-                InObsidian = ($cur.InObsidian -or ($cur.IsRoot -and $sub.Name -ieq '.obsidian'))
-                IsRoot     = $false
-            })
+            $dirStack.Push($sub)
+            $obsStack.Push(($inObsidian -or ($isRoot -and $sub.Name -ieq '.obsidian')))
         }
     } catch {
         # Skip unreadable directories
     }
+    $isRoot = $false
 }
 
 # 1. Obsidian JSON validity
@@ -239,10 +237,26 @@ if (-not $SkipLinks -or -not $SkipOrphans) {
         foreach ($m in $rxLink.Matches($cleaned)) {
             $rawLink = $m.Groups[1].Value.Trim()
             # Handle escaped pipes inside Markdown tables ([[Note\|Alias]])
-            $target = ($rawLink -split '\|', 2)[0].TrimEnd('\')
-            $target = ($target -split '#', 2)[0].Trim().Replace('\', '/')
-            $target = ($target -replace '^(\./)+', '').TrimStart('/')
-            if (-not $target -or $target -match '^https?://' -or $target -match '\{\{.*\}\}' -or $target -match '<%.*%>') { continue }
+            $target = $rawLink
+            $pipeIdx = $target.IndexOf('|')
+            if ($pipeIdx -ge 0) {
+                $target = $target.Substring(0, $pipeIdx).TrimEnd('\')
+            }
+            $hashIdx = $target.IndexOf('#')
+            if ($hashIdx -ge 0) {
+                $target = $target.Substring(0, $hashIdx)
+            }
+            $target = $target.Trim().Replace('\', '/')
+            while ($target.StartsWith('./', $ord)) {
+                $target = $target.Substring(2)
+            }
+            $target = $target.TrimStart('/')
+            if ($target.Length -eq 0) { continue }
+            if ($target.StartsWith('http://', [System.StringComparison]::OrdinalIgnoreCase) -or $target.StartsWith('https://', [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+            $openBrace = $target.IndexOf('{{', $ord)
+            if ($openBrace -ge 0 -and $target.IndexOf('}}', $openBrace + 2, $ord) -ge 0) { continue }
+            $openTemplater = $target.IndexOf('<%', $ord)
+            if ($openTemplater -ge 0 -and $target.IndexOf('%>', $openTemplater + 2, $ord) -ge 0) { continue }
 
             $checkedLinks++
             $targetLower = $target.ToLowerInvariant()
@@ -331,28 +345,49 @@ if ($IndexFile) {
     }
 }
 
-# 6. Optional Scheduled Tasks (exact name match, root folder; single query)
+# 6. Optional Scheduled Tasks (exact name match, root folder; Schedule.Service COM)
 if ($TaskNames.Count -gt 0) {
-    $rootTasksByName = @{}
-    foreach ($task in @(Get-ScheduledTask -TaskPath '\' -ErrorAction SilentlyContinue)) {
-        $rootTasksByName[$task.TaskName] = $task
+    $schedFolder = $null
+    try {
+        $sched = New-Object -ComObject Schedule.Service
+        $sched.Connect()
+        $schedFolder = $sched.GetFolder('\')
+    } catch {
+        $schedFolder = $null
+    }
+    $stateNames = @{
+        0 = 'Unknown'
+        1 = 'Disabled'
+        2 = 'Queued'
+        3 = 'Ready'
+        4 = 'Running'
     }
     foreach ($tn in $TaskNames) {
-        $t = if ($rootTasksByName.ContainsKey($tn)) { $rootTasksByName[$tn] } else { $null }
-        if ($t) {
-            $info = Get-ScheduledTaskInfo -TaskName $t.TaskName -TaskPath $t.TaskPath
-            if ($t.State -eq 'Disabled') {
+        $t = $null
+        if ($null -ne $schedFolder) {
+            try {
+                $t = $schedFolder.GetTask($tn)
+            } catch {
+                $t = $null
+            }
+        }
+        if ($null -ne $t) {
+            $stateInt = [int]$t.State
+            $stateText = if ($stateNames.ContainsKey($stateInt)) { $stateNames[$stateInt] } else { $stateInt.ToString() }
+            $lastResult = [int]$t.LastTaskResult
+            $nextRun = $t.NextRunTime
+            if ($stateText -eq 'Disabled') {
                 $warns++
                 Write-Host "[WARN] Task $tn : State=Disabled"
-            } elseif ($t.State -eq 'Running') {
-                Write-Host "[INFO] Task $tn : State=Running, Next=$($info.NextRunTime)"
-            } elseif ($info.LastTaskResult -eq 267011) {
-                Write-Host "[INFO] Task $tn : State=$($t.State), has not run yet, Next=$($info.NextRunTime)"
-            } elseif ($t.State -eq 'Ready' -and $info.LastTaskResult -eq 0) {
-                Write-Host "[PASS] Task $tn : State=$($t.State), LastResult=0, Next=$($info.NextRunTime)"
+            } elseif ($stateText -eq 'Running') {
+                Write-Host "[INFO] Task $tn : State=Running, Next=$nextRun"
+            } elseif ($lastResult -eq 267011) {
+                Write-Host "[INFO] Task $tn : State=$stateText, has not run yet, Next=$nextRun"
+            } elseif ($stateText -eq 'Ready' -and $lastResult -eq 0) {
+                Write-Host "[PASS] Task $tn : State=$stateText, LastResult=0, Next=$nextRun"
             } else {
                 $warns++
-                Write-Host "[WARN] Task $tn : State=$($t.State), LastResult=$($info.LastTaskResult), Next=$($info.NextRunTime)"
+                Write-Host "[WARN] Task $tn : State=$stateText, LastResult=$lastResult, Next=$nextRun"
             }
         } else {
             $fails++

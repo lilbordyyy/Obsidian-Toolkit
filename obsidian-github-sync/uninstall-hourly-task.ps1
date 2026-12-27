@@ -5,13 +5,19 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$tasks = @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -eq $TaskName -and $_.TaskPath -eq '\' })
-if ($tasks.Count -gt 0) {
-    $tasks | ForEach-Object {
-        if ($PSCmdlet.ShouldProcess($TaskName, "Remove scheduled task '$TaskName'")) {
-            Unregister-ScheduledTask -InputObject $_ -Confirm:$false
-            Write-Output "Removed scheduled task '$TaskName'."
-        }
+$sched = New-Object -ComObject Schedule.Service
+$sched.Connect()
+$folder = $sched.GetFolder('\')
+$task = $null
+try {
+    $task = $folder.GetTask($TaskName)
+} catch {
+    $task = $null
+}
+if ($null -ne $task) {
+    if ($PSCmdlet.ShouldProcess($TaskName, "Remove scheduled task '$TaskName'")) {
+        $folder.DeleteTask($TaskName, 0)
+        Write-Output "Removed scheduled task '$TaskName'."
     }
 } else {
     Write-Output "Scheduled task '$TaskName' not found."
