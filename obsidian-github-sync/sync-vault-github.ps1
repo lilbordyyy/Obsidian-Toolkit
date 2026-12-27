@@ -98,45 +98,67 @@ try {
 
 Push-Location -LiteralPath $resolvedVault
 try {
-    $symRes = Invoke-GitCapture -GitExe $git -GitArgs @('symbolic-ref', '-q', 'HEAD')
-    if ($symRes.ExitCode -ne 0) {
-        Write-SyncLog 'SKIP: Detached HEAD detected. Check out a branch before syncing.'
-        return
-    }
-
-    $statusRes = Invoke-GitCapture -GitExe $git -GitArgs @('status', '--porcelain')
+    $statusRes = Invoke-GitCapture -GitExe $git -GitArgs @('-c', 'core.quotepath=false', 'status', '--porcelain=v2', '--branch')
     if ($statusRes.ExitCode -ne 0) {
         $msg = ($statusRes.Output | Out-String).Trim()
         Write-SyncLog "ERROR: git status failed: $msg"
         throw "git status failed with exit code $($statusRes.ExitCode)"
     }
 
-    $statusLines = @($statusRes.Output | Where-Object { $null -ne $_ -and $_.ToString().Trim().Length -gt 0 })
-    $curBranchRes = Invoke-GitCapture -GitExe $git -GitArgs @('branch', '--show-current')
-    $activeBranch = if ($curBranchRes.ExitCode -eq 0 -and $curBranchRes.Output) {
-        ($curBranchRes.Output | Out-String).Trim()
-    } else {
-        $Branch
+    $headOid = ''
+    $activeBranch = ''
+    $upstream = ''
+    $aheadCount = 0
+    $hasUpstreamAb = $false
+    $dirtyCount = 0
+
+    foreach ($line in $statusRes.Output) {
+        if ($null -eq $line) { continue }
+        $s = $line.ToString()
+        if (-not $s) { continue }
+        if ($s.StartsWith('# branch.oid ', [System.StringComparison]::Ordinal)) {
+            $headOid = $s.Substring(13).Trim()
+        } elseif ($s.StartsWith('# branch.head ', [System.StringComparison]::Ordinal)) {
+            $activeBranch = $s.Substring(14).Trim()
+        } elseif ($s.StartsWith('# branch.upstream ', [System.StringComparison]::Ordinal)) {
+            $upstream = $s.Substring(18).Trim()
+        } elseif ($s.StartsWith('# branch.ab ', [System.StringComparison]::Ordinal)) {
+            $abLine = $s.Substring(12).Trim()
+            if ($abLine -match '^\+(\d+)\s+-(\d+)$') {
+                $aheadCount = [int]$Matches[1]
+                $hasUpstreamAb = $true
+            }
+        } elseif (-not $s.StartsWith('# ', [System.StringComparison]::Ordinal)) {
+            if ($s.Trim().Length -gt 0) { $dirtyCount++ }
+        }
     }
-    if ($activeBranch -and $activeBranch -ne $Branch) {
+
+    if (-not $activeBranch -or $activeBranch -eq '(detached)') {
+        Write-SyncLog 'SKIP: Detached HEAD detected. Check out a branch before syncing.'
+        return
+    }
+    if ($activeBranch -ne $Branch) {
         Write-SyncLog "WARN: Active branch is '$activeBranch' (expected '$Branch'). Using '$activeBranch'."
         $Branch = $activeBranch
     }
 
     # Pull remote updates only when the working tree is clean and HEAD exists
-    $headRes = Invoke-GitCapture -GitExe $git -GitArgs @('rev-parse', 'HEAD')
-    $hasHead = ($headRes.ExitCode -eq 0)
-    if ($statusLines.Count -eq 0 -and $hasHead) {
-        $beforeHead = ($headRes.Output | Out-String).Trim()
-        $pullRes = Invoke-GitCapture -GitExe $git -GitArgs @('pull', '--ff-only', $Remote, $Branch, '--quiet')
+    $hasHead = ($headOid -and $headOid -ne '(initial)')
+    $pulledUpdates = $false
+    if ($dirtyCount -eq 0 -and $hasHead) {
+        $beforeHead = $headOid
+        $pullRes = Invoke-GitCapture -GitExe $git -GitArgs @('pull', '--ff-only', $Remote, $Branch)
+        $pullDetail = ($pullRes.Output | ForEach-Object { $_.ToString() } | Out-String).Trim()
         if ($pullRes.ExitCode -eq 0) {
-            $afterRes = Invoke-GitCapture -GitExe $git -GitArgs @('rev-parse', 'HEAD')
-            $afterHead = if ($afterRes.ExitCode -eq 0) { ($afterRes.Output | Out-String).Trim() } else { '' }
-            if ($beforeHead -and $afterHead -and ($beforeHead -ne $afterHead)) {
-                Write-SyncLog "Pulled remote updates ($($beforeHead.Substring(0,7)) -> $($afterHead.Substring(0,7)))."
+            if ($pullDetail.IndexOf('Already up to date.', [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+                $afterRes = Invoke-GitCapture -GitExe $git -GitArgs @('rev-parse', 'HEAD')
+                $afterHead = if ($afterRes.ExitCode -eq 0) { ($afterRes.Output | Out-String).Trim() } else { '' }
+                if ($beforeHead -and $afterHead -and ($beforeHead -ne $afterHead)) {
+                    $pulledUpdates = $true
+                    Write-SyncLog "Pulled remote updates ($($beforeHead.Substring(0,7)) -> $($afterHead.Substring(0,7)))."
+                }
             }
         } else {
-            $pullDetail = ($pullRes.Output | ForEach-Object { $_.ToString() } | Out-String).Trim()
             if ($pullDetail -match 'Not possible to fast-forward|divergent') {
                 Write-SyncLog "WARN: Fast-forward pull skipped (local and remote diverged). Resolve manually before pushing."
             } elseif ($pullDetail -match 'Authentication failed|Permission denied|could not read Username') {
@@ -153,25 +175,27 @@ try {
         Write-SyncLog 'WARN: No .gitignore found in vault. Add one to avoid pushing plugin data.json, .env, or .trash/.'
     }
 
-    $addRes = Invoke-GitCapture -GitExe $git -GitArgs @('add', '-A')
-    if ($addRes.ExitCode -ne 0) {
-        $msg = ($addRes.Output | Out-String).Trim()
-        Write-SyncLog "ERROR: git add -A failed: $msg"
-        throw "git add -A failed with exit code $($addRes.ExitCode)"
-    }
-
-    $diffRes = Invoke-GitCapture -GitExe $git -GitArgs @('-c', 'core.quotepath=false', 'diff', '--cached', '--name-only')
     $changed = @()
-    if ($diffRes.ExitCode -eq 0) {
-        $changed = @($diffRes.Output | Where-Object { $_ -and $_.ToString().Trim() } | ForEach-Object { $_.ToString().Trim() })
-    }
+    if ($dirtyCount -gt 0) {
+        $addRes = Invoke-GitCapture -GitExe $git -GitArgs @('add', '-A')
+        if ($addRes.ExitCode -ne 0) {
+            $msg = ($addRes.Output | Out-String).Trim()
+            Write-SyncLog "ERROR: git add -A failed: $msg"
+            throw "git add -A failed with exit code $($addRes.ExitCode)"
+        }
 
-    foreach ($relChanged in $changed) {
-        $fullChanged = Join-Path $resolvedVault $relChanged
-        if (Test-Path -LiteralPath $fullChanged -PathType Leaf) {
-            $lenMB = (Get-Item -LiteralPath $fullChanged).Length / 1MB
-            if ($lenMB -gt 50) {
-                Write-SyncLog "WARN: Large staged file ($relChanged, $([math]::Round($lenMB, 1)) MB) may be rejected by GitHub."
+        $diffRes = Invoke-GitCapture -GitExe $git -GitArgs @('-c', 'core.quotepath=false', 'diff', '--cached', '--name-only')
+        if ($diffRes.ExitCode -eq 0) {
+            $changed = @($diffRes.Output | Where-Object { $_ -and $_.ToString().Trim() } | ForEach-Object { $_.ToString().Trim() })
+        }
+
+        foreach ($relChanged in $changed) {
+            $fullChanged = Join-Path $resolvedVault $relChanged
+            if (Test-Path -LiteralPath $fullChanged -PathType Leaf) {
+                $lenMB = (Get-Item -LiteralPath $fullChanged).Length / 1MB
+                if ($lenMB -gt 50) {
+                    Write-SyncLog "WARN: Large staged file ($relChanged, $([math]::Round($lenMB, 1)) MB) may be rejected by GitHub."
+                }
             }
         }
     }
@@ -198,15 +222,28 @@ try {
         }
     }
 
-    $aheadRes = Invoke-GitCapture -GitExe $git -GitArgs @('rev-list', '--count', '@{u}..HEAD')
-    $ahead = if ($aheadRes.ExitCode -eq 0 -and ($aheadRes.Output | Out-String).Trim() -match '^\d+$') {
-        [int](($aheadRes.Output | Out-String).Trim())
-    } elseif ($changed.Count -gt 0) {
-        1
+    if ($changed.Count -eq 0) {
+        if ($hasUpstreamAb -and -not $pulledUpdates) {
+            $ahead = $aheadCount
+        } elseif ($hasHead -and -not $upstream) {
+            $ahead = 1
+        } elseif (-not $hasHead) {
+            $ahead = 0
+        } else {
+            $aheadRes = Invoke-GitCapture -GitExe $git -GitArgs @('rev-list', '--count', '@{u}..HEAD')
+            $aheadText = ($aheadRes.Output | Out-String).Trim()
+            $ahead = if ($aheadRes.ExitCode -eq 0 -and $aheadText -match '^\d+$') { [int]$aheadText } else { 0 }
+        }
     } else {
-        # Check if HEAD exists and has no upstream yet
-        $hasHeadNow = (Invoke-GitCapture -GitExe $git -GitArgs @('rev-parse', 'HEAD')).ExitCode -eq 0
-        if ($hasHeadNow -and $aheadRes.ExitCode -ne 0) { 1 } else { 0 }
+        if ($hasUpstreamAb) {
+            $ahead = $aheadCount + 1
+        } elseif (-not $upstream) {
+            $ahead = 1
+        } else {
+            $aheadRes = Invoke-GitCapture -GitExe $git -GitArgs @('rev-list', '--count', '@{u}..HEAD')
+            $aheadText = ($aheadRes.Output | Out-String).Trim()
+            $ahead = if ($aheadRes.ExitCode -eq 0 -and $aheadText -match '^\d+$') { [int]$aheadText } else { 1 }
+        }
     }
 
     if ($ahead -eq 0) {

@@ -10,23 +10,41 @@ $installTaskScript = Join-Path $repoRoot 'obsidian-github-sync\install-hourly-ta
 $uninstallTaskScript = Join-Path $repoRoot 'obsidian-github-sync\uninstall-hourly-task.ps1'
 $setupScript = Join-Path $repoRoot 'setup.ps1'
 
-$passed = 0
-$failed = 0
+$tests = New-Object 'System.Collections.Generic.List[object]'
+$hasGit = [bool](Get-Command git -ErrorAction SilentlyContinue)
 
-function Invoke-Test {
+function Register-Test {
     param(
         [string]$Name,
         [scriptblock]$Body
     )
-    try {
-        & $Body
-        Write-Host "[PASS] $Name" -ForegroundColor Green
-        $script:passed++
-    } catch {
-        Write-Host "[FAIL] $Name :: $($_.Exception.Message)" -ForegroundColor Red
-        $script:failed++
-    }
+    $tests.Add([PSCustomObject]@{
+        Name = $Name
+        Body = $Body.ToString()
+    })
 }
+
+# Helper definitions injected into each parallel runspace worker
+$workerBootstrap = @'
+param(
+    [string]$TestName,
+    [string]$TestBody,
+    [hashtable]$Ctx
+)
+
+$ErrorActionPreference = 'Stop'
+
+$repoRoot            = $Ctx.RepoRoot
+$tempRoot            = $Ctx.TempRoot
+$vaultCheckScript    = $Ctx.VaultCheckScript
+$syncScript          = $Ctx.SyncScript
+$convertScript       = $Ctx.ConvertScript
+$installMenuScript   = $Ctx.InstallMenuScript
+$uninstallMenuScript = $Ctx.UninstallMenuScript
+$installTaskScript   = $Ctx.InstallTaskScript
+$uninstallTaskScript = $Ctx.UninstallTaskScript
+$setupScript         = $Ctx.SetupScript
+$psExe               = $Ctx.PsExe
 
 function Assert-True {
     param([bool]$Condition, [string]$Message = 'Expected condition to be true.')
@@ -41,19 +59,84 @@ function Assert-Contains {
     }
 }
 
-function Invoke-TestGit {
-    param([string[]]$GitArgs)
-    $prevErr = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
+function Format-ProcessArg {
+    param([string]$Arg)
+    if ($null -eq $Arg -or $Arg.Length -eq 0) { return '""' }
+    if ($Arg.IndexOfAny([char[]]@(' ', "`t", '"')) -lt 0) { return $Arg }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('"')
+    $backslashes = 0
+    for ($i = 0; $i -lt $Arg.Length; $i++) {
+        $ch = $Arg[$i]
+        if ($ch -eq '\') {
+            $backslashes++
+        } elseif ($ch -eq '"') {
+            [void]$sb.Append('\', $backslashes * 2 + 1)
+            [void]$sb.Append('"')
+            $backslashes = 0
+        } else {
+            if ($backslashes -gt 0) {
+                [void]$sb.Append('\', $backslashes)
+                $backslashes = 0
+            }
+            [void]$sb.Append($ch)
+        }
+    }
+    if ($backslashes -gt 0) {
+        [void]$sb.Append('\', $backslashes * 2)
+    }
+    [void]$sb.Append('"')
+    return $sb.ToString()
+}
+
+function Invoke-ProcessCapture {
+    param(
+        [string]$FileName,
+        [string]$Arguments,
+        [hashtable]$EnvOverrides = @{},
+        [string]$StdinText = $null
+    )
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $FileName
+    $psi.Arguments = $Arguments
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    if ($null -ne $StdinText) {
+        $psi.RedirectStandardInput = $true
+    }
+    foreach ($k in $EnvOverrides.Keys) {
+        $psi.EnvironmentVariables[$k] = [string]$EnvOverrides[$k]
+    }
+    $proc = $null
     try {
-        $out = & git @GitArgs 2>&1
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
+        if ($null -ne $StdinText) {
+            $proc.StandardInput.WriteLine($StdinText)
+            $proc.StandardInput.Close()
+        }
+        $proc.WaitForExit()
+        $combined = $stdoutTask.Result
+        if ($stderrTask.Result) {
+            if ($combined) { $combined += "`n" }
+            $combined += $stderrTask.Result
+        }
         return [PSCustomObject]@{
-            ExitCode = $LASTEXITCODE
-            Output   = ($out | Out-String)
+            ExitCode = $proc.ExitCode
+            Output   = $combined
         }
     } finally {
-        $ErrorActionPreference = $prevErr
+        if ($null -ne $proc) { $proc.Dispose() }
     }
+}
+
+function Invoke-TestGit {
+    param([string[]]$GitArgs)
+    $argLine = ($GitArgs | ForEach-Object { Format-ProcessArg $_ }) -join ' '
+    return Invoke-ProcessCapture -FileName 'git' -Arguments $argLine
 }
 
 function Invoke-PsScript {
@@ -62,26 +145,22 @@ function Invoke-PsScript {
         [string[]]$Arguments = @(),
         [hashtable]$EnvOverrides = @{}
     )
-    $prevEnv = @{}
-    foreach ($k in $EnvOverrides.Keys) {
-        $prevEnv[$k] = [Environment]::GetEnvironmentVariable($k, 'Process')
-        [Environment]::SetEnvironmentVariable($k, $EnvOverrides[$k], 'Process')
+    $allArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ScriptPath) + $Arguments
+    $argLine = ($allArgs | ForEach-Object { Format-ProcessArg $_ }) -join ' '
+    return Invoke-ProcessCapture -FileName $psExe -Arguments $argLine -EnvOverrides $EnvOverrides
+}
+
+function Invoke-CmdLauncher {
+    param(
+        [string]$LauncherPath,
+        [string]$StdinText = $null
+    )
+    $cmdExe = Join-Path $env:SystemRoot 'System32\cmd.exe'
+    $envMap = @{
+        OBSIDIAN_TOOLS_NO_PAUSE = '1'
+        OBSIDIAN_TEST_LAUNCHER  = $LauncherPath
     }
-    $exe = (Get-Process -Id $PID).Path
-    $prevErr = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        $out = & $exe -NoProfile -ExecutionPolicy Bypass -File $ScriptPath @Arguments 2>&1
-        return [PSCustomObject]@{
-            ExitCode = $LASTEXITCODE
-            Output   = ($out | Out-String)
-        }
-    } finally {
-        $ErrorActionPreference = $prevErr
-        foreach ($k in $EnvOverrides.Keys) {
-            [Environment]::SetEnvironmentVariable($k, $prevEnv[$k], 'Process')
-        }
-    }
+    return Invoke-ProcessCapture -FileName $cmdExe -Arguments '/d /c "call "%OBSIDIAN_TEST_LAUNCHER%""' -EnvOverrides $envMap -StdinText $StdinText
 }
 
 function Write-Utf8NoBom {
@@ -94,6 +173,22 @@ function Write-Utf8NoBom {
     [System.IO.File]::WriteAllText($Path, $Content, $enc)
 }
 
+try {
+    & ([scriptblock]::Create($TestBody))
+    return [PSCustomObject]@{
+        Name   = $TestName
+        Passed = $true
+        Error  = ''
+    }
+} catch {
+    return [PSCustomObject]@{
+        Name   = $TestName
+        Passed = $false
+        Error  = $_.Exception.Message
+    }
+}
+'@
+
 $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("obsidian-tools-tests-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null
 
@@ -101,7 +196,7 @@ try {
     # ------------------------------------------------------------
     # 1. Test-VaultHealth.ps1
     # ------------------------------------------------------------
-    Invoke-Test 'VaultHealth: valid JSON, wikilinks, subfolder suffix non-orphan, IndexFile without .md' {
+    Register-Test 'VaultHealth: valid JSON, wikilinks, subfolder suffix non-orphan, IndexFile without .md' {
         $vault = Join-Path $tempRoot 'vault-ok'
         Write-Utf8NoBom (Join-Path $vault '.obsidian\app.json') '{"strictLineBreaks":false}'
         $homeContent = @'
@@ -124,7 +219,7 @@ Links: [[Sub/DeepNote]] [[DeepNote\|Alias]] [[image.png]] [[Note#Heading]] [[{{d
         Assert-Contains $res.Output '[PASS] HomeIndex.md lines:'
     }
 
-    Invoke-Test 'VaultHealth: nested notes, alias wikilinks, and heading links' {
+    Register-Test 'VaultHealth: nested notes, alias wikilinks, and heading links' {
         $vault = Join-Path $tempRoot 'vault-nested-links'
         Write-Utf8NoBom (Join-Path $vault 'Home.md') '[[Note|Alias]] [[Note#Section]] [[Archive/Nested/Note]]'
         Write-Utf8NoBom (Join-Path $vault 'Archive\Nested\Note.md') '# Section'
@@ -135,7 +230,7 @@ Links: [[Sub/DeepNote]] [[DeepNote\|Alias]] [[image.png]] [[Note#Heading]] [[{{d
         Assert-Contains $res.Output '[PASS] Orphan notes: 0'
     }
 
-    Invoke-Test 'VaultHealth: detects broken wikilinks and empty/corrupt JSON' {
+    Register-Test 'VaultHealth: detects broken wikilinks and empty/corrupt JSON' {
         $vault = Join-Path $tempRoot 'vault-bad'
         Write-Utf8NoBom (Join-Path $vault '.obsidian\broken.json') '{not-json'
         Write-Utf8NoBom (Join-Path $vault '.obsidian\empty.json') '   '
@@ -149,7 +244,7 @@ Links: [[Sub/DeepNote]] [[DeepNote\|Alias]] [[image.png]] [[Note#Heading]] [[{{d
         Assert-Contains $res.Output '[WARN] Broken wikilinks: 1'
     }
 
-    Invoke-Test 'VaultHealth: handles bracket path [test] vault' {
+    Register-Test 'VaultHealth: handles bracket path [test] vault' {
         $vault = Join-Path $tempRoot 'vault [brackets]'
         Write-Utf8NoBom (Join-Path $vault '.obsidian\app.json') '{}'
         Write-Utf8NoBom (Join-Path $vault 'index.md') 'See [[Target]].'
@@ -161,7 +256,7 @@ Links: [[Sub/DeepNote]] [[DeepNote\|Alias]] [[image.png]] [[Note#Heading]] [[{{d
         Assert-Contains $res.Output '0 broken'
     }
 
-    Invoke-Test 'VaultHealth: fails cleanly on missing vault path' {
+    Register-Test 'VaultHealth: fails cleanly on missing vault path' {
         $missing = Join-Path $tempRoot 'does-not-exist'
         $res = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $missing)
         Assert-True ($res.ExitCode -eq 1) "Expected exit 1, got $($res.ExitCode)"
@@ -171,9 +266,8 @@ Links: [[Sub/DeepNote]] [[DeepNote\|Alias]] [[image.png]] [[Note#Heading]] [[{{d
     # ------------------------------------------------------------
     # 2. sync-vault-github.ps1
     # ------------------------------------------------------------
-    $hasGit = [bool](Get-Command git -ErrorAction SilentlyContinue)
     if ($hasGit) {
-        Invoke-Test 'GitSync: commits, pushes to bare remote, pulls updates, and skips clean no-op' {
+        Register-Test 'GitSync: commits, pushes to bare remote, pulls updates, and skips clean no-op' {
             $bare = Join-Path $tempRoot 'remote.git'
             $work1 = Join-Path $tempRoot 'work1'
             $work2 = Join-Path $tempRoot 'work2'
@@ -184,37 +278,27 @@ Links: [[Sub/DeepNote]] [[DeepNote\|Alias]] [[image.png]] [[Note#Heading]] [[{{d
 
             $g = Invoke-TestGit @('clone', $bare, $work1)
             Assert-True ($g.ExitCode -eq 0) "git clone work1 failed: $($g.Output)"
-            Push-Location -LiteralPath $work1
-            try {
-                [void](Invoke-TestGit @('config', 'user.name', 'Test User'))
-                [void](Invoke-TestGit @('config', 'user.email', 'test@example.com'))
-                [void](Invoke-TestGit @('checkout', '-B', 'main'))
-                Write-Utf8NoBom (Join-Path $work1 'First.md') 'hello'
-                $r1 = Invoke-PsScript -ScriptPath $syncScript -Arguments @('-VaultPath', $work1, '-Branch', 'main', '-Remote', 'origin', '-LogPath', $logFile)
-                Assert-True ($r1.ExitCode -eq 0) "First sync failed: $($r1.Output)"
-                Assert-Contains $r1.Output 'Synced vault to GitHub'
+            [void](Invoke-TestGit @('-C', $work1, 'config', 'user.name', 'Test User'))
+            [void](Invoke-TestGit @('-C', $work1, 'config', 'user.email', 'test@example.com'))
+            [void](Invoke-TestGit @('-C', $work1, 'checkout', '-B', 'main'))
+            Write-Utf8NoBom (Join-Path $work1 'First.md') 'hello'
+            $r1 = Invoke-PsScript -ScriptPath $syncScript -Arguments @('-VaultPath', $work1, '-Branch', 'main', '-Remote', 'origin', '-LogPath', $logFile)
+            Assert-True ($r1.ExitCode -eq 0) "First sync failed: $($r1.Output)"
+            Assert-Contains $r1.Output 'Synced vault to GitHub'
 
-                $r2 = Invoke-PsScript -ScriptPath $syncScript -Arguments @('-VaultPath', $work1, '-Branch', 'main', '-Remote', 'origin', '-LogPath', $logFile)
-                Assert-True ($r2.ExitCode -eq 0) "Second sync failed: $($r2.Output)"
-                Assert-Contains $r2.Output 'No vault changes to sync.'
-            } finally {
-                Pop-Location
-            }
+            $r2 = Invoke-PsScript -ScriptPath $syncScript -Arguments @('-VaultPath', $work1, '-Branch', 'main', '-Remote', 'origin', '-LogPath', $logFile)
+            Assert-True ($r2.ExitCode -eq 0) "Second sync failed: $($r2.Output)"
+            Assert-Contains $r2.Output 'No vault changes to sync.'
 
             $g = Invoke-TestGit @('clone', $bare, $work2)
             Assert-True ($g.ExitCode -eq 0) "git clone work2 failed: $($g.Output)"
-            Push-Location -LiteralPath $work2
-            try {
-                [void](Invoke-TestGit @('config', 'user.name', 'Test User 2'))
-                [void](Invoke-TestGit @('config', 'user.email', 'test2@example.com'))
-                Write-Utf8NoBom (Join-Path $work2 'Remote.md') 'from remote'
-                [void](Invoke-TestGit @('add', '-A'))
-                [void](Invoke-TestGit @('commit', '-m', 'remote update'))
-                $gPush = Invoke-TestGit @('push', 'origin', 'main')
-                Assert-True ($gPush.ExitCode -eq 0) "work2 push failed: $($gPush.Output)"
-            } finally {
-                Pop-Location
-            }
+            [void](Invoke-TestGit @('-C', $work2, 'config', 'user.name', 'Test User 2'))
+            [void](Invoke-TestGit @('-C', $work2, 'config', 'user.email', 'test2@example.com'))
+            Write-Utf8NoBom (Join-Path $work2 'Remote.md') 'from remote'
+            [void](Invoke-TestGit @('-C', $work2, 'add', '-A'))
+            [void](Invoke-TestGit @('-C', $work2, 'commit', '-m', 'remote update'))
+            $gPush = Invoke-TestGit @('-C', $work2, 'push', 'origin', 'main')
+            Assert-True ($gPush.ExitCode -eq 0) "work2 push failed: $($gPush.Output)"
 
             $r3 = Invoke-PsScript -ScriptPath $syncScript -Arguments @('-VaultPath', $work1, '-Branch', 'main', '-Remote', 'origin', '-LogPath', $logFile)
             Assert-True ($r3.ExitCode -eq 0) "Pull sync failed: $($r3.Output)"
@@ -229,7 +313,7 @@ Links: [[Sub/DeepNote]] [[DeepNote\|Alias]] [[image.png]] [[Note#Heading]] [[{{d
             Assert-True ($lastMsg.IndexOf('SecretNote', [System.StringComparison]::Ordinal) -lt 0) "Commit message leaked filename: $lastMsg"
         }
 
-        Invoke-Test 'GitSync: skips active MERGE_HEAD and detached HEAD safely' {
+        Register-Test 'GitSync: skips active MERGE_HEAD and detached HEAD safely' {
             $repo = Join-Path $tempRoot 'sync-guards'
             $logFile = Join-Path $tempRoot 'sync-guards.log'
             New-Item -ItemType Directory -Force -Path $repo | Out-Null
@@ -261,7 +345,7 @@ Links: [[Sub/DeepNote]] [[DeepNote\|Alias]] [[image.png]] [[Note#Heading]] [[{{d
     # ------------------------------------------------------------
     # 3. convert-to-markdown.ps1 (overwrite guard & partial cleanup)
     # ------------------------------------------------------------
-    Invoke-Test 'ConvertToMarkdown: overwrite guard creates -1.md and handles [brackets]' {
+    Register-Test 'ConvertToMarkdown: overwrite guard creates -1.md and handles [brackets]' {
         $fakeBin = Join-Path $tempRoot 'fake-bin'
         $workDir = Join-Path $tempRoot 'docs [test]'
         New-Item -ItemType Directory -Force -Path $fakeBin | Out-Null
@@ -286,7 +370,7 @@ exit /b 0
         Assert-Contains $orig 'existing note' 'Existing sample.md was overwritten!'
     }
 
-    Invoke-Test 'ConvertToMarkdown: removes partial output file when markitdown fails' {
+    Register-Test 'ConvertToMarkdown: removes partial output file when markitdown fails' {
         $fakeBin = Join-Path $tempRoot 'fake-fail-bin'
         $workDir = Join-Path $tempRoot 'docs-fail'
         New-Item -ItemType Directory -Force -Path $fakeBin | Out-Null
@@ -311,7 +395,7 @@ exit /b 2
     # ------------------------------------------------------------
     # 4. Script AST & helper checks
     # ------------------------------------------------------------
-    Invoke-Test 'Setup & install-hourly-task preserve drive-root handling' {
+    Register-Test 'Setup & install-hourly-task preserve drive-root handling' {
         $setupText = Get-Content -LiteralPath $setupScript -Raw -Encoding UTF8
         Assert-Contains $setupText '^[A-Za-z]:[/\\]?$' 'setup.ps1 missing drive-root preservation regex'
 
@@ -319,69 +403,39 @@ exit /b 2
         Assert-Contains $installText '$cliVault' 'install-hourly-task.ps1 missing drive-root quote escaping'
     }
 
-    Invoke-Test 'Start-Setup.cmd launches setup.ps1 and exits cleanly on 0' {
+    Register-Test 'Start-Setup.cmd launches setup.ps1 and exits cleanly on 0' {
         $launcher = Join-Path $repoRoot 'Start-Setup.cmd'
         Assert-True (Test-Path -LiteralPath $launcher -PathType Leaf) 'Start-Setup.cmd missing'
-        $prevNoPause = $env:OBSIDIAN_TOOLS_NO_PAUSE
-        $prevLauncher = $env:OBSIDIAN_TEST_LAUNCHER
-        try {
-            $env:OBSIDIAN_TOOLS_NO_PAUSE = '1'
-            $env:OBSIDIAN_TEST_LAUNCHER = $launcher
-            $out = ('0' | & cmd.exe /d /c 'call "%OBSIDIAN_TEST_LAUNCHER%"' 2>&1) | Out-String
-            $code = $LASTEXITCODE
-        } finally {
-            $env:OBSIDIAN_TOOLS_NO_PAUSE = $prevNoPause
-            $env:OBSIDIAN_TEST_LAUNCHER = $prevLauncher
-        }
-        Assert-True ($code -eq 0) "Expected exit 0, got $code. Output:`n$out"
-        Assert-Contains $out '=== Obsidian Tools for Windows ==='
+        $res = Invoke-CmdLauncher -LauncherPath $launcher -StdinText '0'
+        Assert-True ($res.ExitCode -eq 0) "Expected exit 0, got $($res.ExitCode). Output:`n$($res.Output)"
+        Assert-Contains $res.Output '=== Obsidian Tools for Windows ==='
     }
 
-    Invoke-Test 'Start-Setup.cmd works from path with spaces, [brackets], and &' {
+    Register-Test 'Start-Setup.cmd works from path with spaces, [brackets], and &' {
         $specialDir = Join-Path $tempRoot 'obs [test] & launch'
         New-Item -ItemType Directory -Force -Path $specialDir | Out-Null
         Copy-Item -LiteralPath (Join-Path $repoRoot 'Start-Setup.cmd') -Destination (Join-Path $specialDir 'Start-Setup.cmd')
         Copy-Item -LiteralPath $setupScript -Destination (Join-Path $specialDir 'setup.ps1')
         $launcher = Join-Path $specialDir 'Start-Setup.cmd'
-        $prevNoPause = $env:OBSIDIAN_TOOLS_NO_PAUSE
-        $prevLauncher = $env:OBSIDIAN_TEST_LAUNCHER
-        try {
-            $env:OBSIDIAN_TOOLS_NO_PAUSE = '1'
-            $env:OBSIDIAN_TEST_LAUNCHER = $launcher
-            $out = ('0' | & cmd.exe /d /c 'call "%OBSIDIAN_TEST_LAUNCHER%"' 2>&1) | Out-String
-            $code = $LASTEXITCODE
-        } finally {
-            $env:OBSIDIAN_TOOLS_NO_PAUSE = $prevNoPause
-            $env:OBSIDIAN_TEST_LAUNCHER = $prevLauncher
-        }
-        Assert-True ($code -eq 0) "Expected exit 0, got $code. Output:`n$out"
-        Assert-Contains $out '=== Obsidian Tools for Windows ==='
+        $res = Invoke-CmdLauncher -LauncherPath $launcher -StdinText '0'
+        Assert-True ($res.ExitCode -eq 0) "Expected exit 0, got $($res.ExitCode). Output:`n$($res.Output)"
+        Assert-Contains $res.Output '=== Obsidian Tools for Windows ==='
     }
 
-    Invoke-Test 'Start-Setup.cmd exits 1 with extract message when setup.ps1 is missing' {
+    Register-Test 'Start-Setup.cmd exits 1 with extract message when setup.ps1 is missing' {
         $emptyDir = Join-Path $tempRoot 'only-launcher'
         New-Item -ItemType Directory -Force -Path $emptyDir | Out-Null
         Copy-Item -LiteralPath (Join-Path $repoRoot 'Start-Setup.cmd') -Destination (Join-Path $emptyDir 'Start-Setup.cmd')
         $launcher = Join-Path $emptyDir 'Start-Setup.cmd'
-        $prevNoPause = $env:OBSIDIAN_TOOLS_NO_PAUSE
-        $prevLauncher = $env:OBSIDIAN_TEST_LAUNCHER
-        try {
-            $env:OBSIDIAN_TOOLS_NO_PAUSE = '1'
-            $env:OBSIDIAN_TEST_LAUNCHER = $launcher
-            $out = (& cmd.exe /d /c 'call "%OBSIDIAN_TEST_LAUNCHER%"' 2>&1) | Out-String
-            $code = $LASTEXITCODE
-        } finally {
-            $env:OBSIDIAN_TOOLS_NO_PAUSE = $prevNoPause
-            $env:OBSIDIAN_TEST_LAUNCHER = $prevLauncher
-        }
-        Assert-True ($code -eq 1) "Expected exit 1, got $code. Output:`n$out"
-        Assert-Contains $out 'setup.ps1 was not found'
+        $res = Invoke-CmdLauncher -LauncherPath $launcher
+        Assert-True ($res.ExitCode -eq 1) "Expected exit 1, got $($res.ExitCode). Output:`n$($res.Output)"
+        Assert-Contains $res.Output 'setup.ps1 was not found'
     }
 
     # ------------------------------------------------------------
     # 5. Expanded coverage: empty output, -WhatIf installers, VaultHealth checks #4-#9
     # ------------------------------------------------------------
-    Invoke-Test 'VaultHealth: warns only for files above MaxFileSizeMB' {
+    Register-Test 'VaultHealth: warns only for files above MaxFileSizeMB' {
         $vault = Join-Path $tempRoot 'vault-file-size-threshold'
         Write-Utf8NoBom (Join-Path $vault 'small.txt') ('x' * 32)
         Write-Utf8NoBom (Join-Path $vault 'large.bin') ('x' * ((1MB) + 1))
@@ -398,7 +452,21 @@ exit /b 2
         Assert-True ($res.Output.IndexOf('small.txt', [System.StringComparison]::Ordinal) -lt 0) 'File below the threshold was reported as large.'
     }
 
-    Invoke-Test 'ConvertToMarkdown: fails and cleans up when markitdown writes 0-byte file' {
+    Register-Test 'VaultHealth: reports missing scheduled task cleanly via Schedule.Service' {
+        $vault = Join-Path $tempRoot 'vault-missing-task'
+        Write-Utf8NoBom (Join-Path $vault 'index.md') 'hello'
+
+        $res = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @(
+            '-VaultPath', $vault,
+            '-TaskNames', 'NonExistentTestTask',
+            '-SkipLinks',
+            '-SkipOrphans'
+        )
+        Assert-True ($res.ExitCode -eq 1) "Expected exit 1 for missing task, got $($res.ExitCode): $($res.Output)"
+        Assert-Contains $res.Output '[FAIL] Task NonExistentTestTask missing'
+    }
+
+    Register-Test 'ConvertToMarkdown: fails and cleans up when markitdown writes 0-byte file' {
         $fakeBin = Join-Path $tempRoot 'fake-empty-bin'
         $workDir = Join-Path $tempRoot 'docs-empty'
         New-Item -ItemType Directory -Force -Path $fakeBin | Out-Null
@@ -420,7 +488,7 @@ exit /b 0
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $workDir 'empty.md'))) '0-byte output empty.md was not cleaned up!'
     }
 
-    Invoke-Test 'Installers & uninstallers support -WhatIf safely' {
+    Register-Test 'Installers & uninstallers support -WhatIf safely' {
         $r1 = Invoke-PsScript -ScriptPath $installMenuScript -Arguments @('-WhatIf')
         Assert-True ($r1.ExitCode -eq 0) "install-context-menu -WhatIf failed: $($r1.Output)"
         $r2 = Invoke-PsScript -ScriptPath $uninstallMenuScript -Arguments @('-WhatIf')
@@ -430,7 +498,7 @@ exit /b 0
     }
 
     if ($hasGit) {
-        Invoke-Test 'install-hourly-task supports -WhatIf and rejects invalid -Branch' {
+        Register-Test 'install-hourly-task supports -WhatIf and rejects invalid -Branch' {
             $repo = Join-Path $tempRoot 'task-test-repo'
             New-Item -ItemType Directory -Force -Path $repo | Out-Null
             [void](Invoke-TestGit @('-C', $repo, 'init', '-b', 'main'))
@@ -447,7 +515,7 @@ exit /b 0
         }
     }
 
-    Invoke-Test 'VaultHealth: checks large files, backup ZIP, required files, corrupt .git, and skip flags' {
+    Register-Test 'VaultHealth: checks large files, backup ZIP, required files, corrupt .git, and skip flags' {
         $vault = Join-Path $tempRoot 'vault-extra'
         $backupDir = Join-Path $tempRoot 'vault-backups'
         New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
@@ -472,7 +540,7 @@ exit /b 0
         Assert-True ($res.Output.IndexOf('NativeCommandError', [System.StringComparison]::Ordinal) -lt 0) 'Raw NativeCommandError leaked!'
     }
 
-    Invoke-Test 'VaultHealth: case-insensitive suffix/basename collisions and attachment suffixes' {
+    Register-Test 'VaultHealth: case-insensitive suffix/basename collisions and attachment suffixes' {
         $vault = Join-Path $tempRoot 'vault-suffix-collisions'
         Write-Utf8NoBom (Join-Path $vault 'index.md') '[[a/shared]] [[b/shared.md]] [[sub/pic.png]] [[SHARED]]'
         Write-Utf8NoBom (Join-Path $vault 'Dir1\A\Shared.md') 'One'
@@ -486,7 +554,7 @@ exit /b 0
     }
 
     if ($hasGit) {
-        Invoke-Test 'VaultHealth: git porcelain v2 reports branch, dirty count, and upstream' {
+        Register-Test 'VaultHealth: git porcelain v2 reports branch, dirty count, and upstream' {
             $bare = Join-Path $tempRoot 'vh-remote.git'
             $work = Join-Path $tempRoot 'vh-work'
             [void](Invoke-TestGit @('init', '--bare', '-b', 'main', $bare))
@@ -503,6 +571,69 @@ exit /b 0
             Assert-True ($res.ExitCode -eq 0) "Expected exit 0, got $($res.ExitCode): $($res.Output)"
             Assert-Contains $res.Output '[PASS] Git branch: main | Uncommitted: 1 | vs origin/main : ahead 0 / behind 0'
         }
+    }
+
+    # Execute all registered tests concurrently and report in deterministic order
+    $ctx = @{
+        RepoRoot            = $repoRoot
+        TempRoot            = $tempRoot
+        VaultCheckScript    = $vaultCheckScript
+        SyncScript          = $syncScript
+        ConvertScript       = $convertScript
+        InstallMenuScript   = $installMenuScript
+        UninstallMenuScript = $uninstallMenuScript
+        InstallTaskScript   = $installTaskScript
+        UninstallTaskScript = $uninstallTaskScript
+        SetupScript         = $setupScript
+        PsExe               = (Get-Process -Id $PID).Path
+    }
+
+    $maxThreads = [Math]::Min([Environment]::ProcessorCount, 8)
+    $pool = [RunspaceFactory]::CreateRunspacePool(1, $maxThreads)
+    $pool.Open()
+    $jobs = New-Object 'System.Collections.Generic.List[object]'
+    try {
+        foreach ($t in $tests) {
+            $ps = [PowerShell]::Create()
+            $ps.RunspacePool = $pool
+            [void]$ps.AddScript($workerBootstrap).AddArgument($t.Name).AddArgument($t.Body).AddArgument($ctx)
+            $jobs.Add([PSCustomObject]@{
+                Name   = $t.Name
+                PS     = $ps
+                Handle = $ps.BeginInvoke()
+            })
+        }
+
+        $passed = 0
+        $failed = 0
+        foreach ($job in $jobs) {
+            try {
+                $res = $job.PS.EndInvoke($job.Handle)
+                $entry = $res | Select-Object -Last 1
+                if ($null -ne $entry -and $entry.Passed) {
+                    Write-Host "[PASS] $($job.Name)" -ForegroundColor Green
+                    $passed++
+                } else {
+                    $errText = if ($null -ne $entry -and $entry.Error) {
+                        $entry.Error
+                    } elseif ($job.PS.Streams.Error.Count -gt 0) {
+                        ($job.PS.Streams.Error | ForEach-Object { $_.ToString() }) -join '; '
+                    } else {
+                        'Unknown test failure'
+                    }
+                    Write-Host "[FAIL] $($job.Name) :: $errText" -ForegroundColor Red
+                    $failed++
+                }
+            } catch {
+                Write-Host "[FAIL] $($job.Name) :: $($_.Exception.Message)" -ForegroundColor Red
+                $failed++
+            } finally {
+                $job.PS.Dispose()
+            }
+        }
+    } finally {
+        $pool.Close()
+        $pool.Dispose()
     }
 } finally {
     if (Test-Path -LiteralPath $tempRoot) {
