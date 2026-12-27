@@ -142,59 +142,67 @@ if (Test-Path -LiteralPath $obsidianDir -PathType Container) {
 
 # 2. Broken [[wikilinks]] & 3. Orphan notes
 if (-not $SkipLinks -or -not $SkipOrphans) {
-    $validTargets = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-    $incoming = @{}
-    $noteMeta = New-Object 'System.Collections.Generic.List[object]'
+    $ordIgnore = [System.StringComparer]::OrdinalIgnoreCase
+    $validTargets = [System.Collections.Generic.HashSet[string]]::new($ordIgnore)
+    $incoming = [System.Collections.Generic.Dictionary[string, int]]::new($ordIgnore)
+    $noteMeta = [System.Collections.Generic.List[object]]::new($mdFiles.Count)
+    $baseToKeys = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[string]]]::new($ordIgnore)
+    $suffixToKeys = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[string]]]::new($ordIgnore)
+    $buildOrphanIndex = (-not $SkipOrphans)
 
     foreach ($vf in $allVaultFiles) {
         $relPath = $vf.FullName.Substring($rootPrefixLen).Replace('\', '/')
         [void]$validTargets.Add($relPath)
         [void]$validTargets.Add($vf.Name)
 
-        $parts = $relPath -split '/'
-        for ($i = 1; $i -lt $parts.Length; $i++) {
-            $suffix = ($parts[$i..($parts.Length - 1)]) -join '/'
-            [void]$validTargets.Add($suffix)
-            if ($vf.Extension -ieq '.md' -and $suffix.EndsWith('.md', [System.StringComparison]::OrdinalIgnoreCase)) {
-                [void]$validTargets.Add($suffix.Substring(0, $suffix.Length - 3))
-            }
-        }
-
         if ($vf.Extension -ieq '.md') {
             $relNoExt = $relPath.Substring(0, $relPath.Length - 3)
+            $relNoExtKey = $relNoExt.ToLowerInvariant()
+            $baseName = $vf.BaseName
             [void]$validTargets.Add($relNoExt)
-            [void]$validTargets.Add($vf.BaseName)
-        }
-    }
+            [void]$validTargets.Add($baseName)
+            $incoming[$relNoExtKey] = 0
+            $noteMeta.Add([PSCustomObject]@{
+                File     = $vf
+                RelPath  = $relPath
+                RelNoExt = $relNoExtKey
+            })
 
-    foreach ($mf in $mdFiles) {
-        $relPath = $mf.FullName.Substring($rootPrefixLen).Replace('\', '/')
-        $relNoExt = $relPath.Substring(0, $relPath.Length - 3)
-        $incoming[$relNoExt.ToLowerInvariant()] = 0
-        $noteMeta.Add([PSCustomObject]@{
-            File      = $mf
-            RelPath   = $relPath
-            RelNoExt  = $relNoExt.ToLowerInvariant()
-            BaseNoExt = $mf.BaseName.ToLowerInvariant()
-        })
-    }
-
-    $baseToKeys = @{}
-    $suffixToKeys = @{}
-    if (-not $SkipOrphans) {
-        foreach ($n in $noteMeta) {
-            if (-not $baseToKeys.ContainsKey($n.BaseNoExt)) {
-                $baseToKeys[$n.BaseNoExt] = New-Object 'System.Collections.Generic.List[string]'
-            }
-            $baseToKeys[$n.BaseNoExt].Add($n.RelNoExt)
-
-            $parts = $n.RelNoExt -split '/'
-            for ($i = 1; $i -lt $parts.Length; $i++) {
-                $suffix = ($parts[$i..($parts.Length - 1)]) -join '/'
-                if (-not $suffixToKeys.ContainsKey($suffix)) {
-                    $suffixToKeys[$suffix] = New-Object 'System.Collections.Generic.List[string]'
+            if ($buildOrphanIndex) {
+                $baseList = $null
+                if (-not $baseToKeys.TryGetValue($baseName, [ref]$baseList)) {
+                    $baseList = [System.Collections.Generic.List[string]]::new()
+                    $baseToKeys[$baseName] = $baseList
                 }
-                $suffixToKeys[$suffix].Add($n.RelNoExt)
+                $baseList.Add($relNoExtKey)
+
+                $slashIdx = $relNoExt.IndexOf('/')
+                while ($slashIdx -ge 0) {
+                    $suffixNoExt = $relNoExt.Substring($slashIdx + 1)
+                    [void]$validTargets.Add($suffixNoExt)
+                    [void]$validTargets.Add($suffixNoExt + '.md')
+                    $sufList = $null
+                    if (-not $suffixToKeys.TryGetValue($suffixNoExt, [ref]$sufList)) {
+                        $sufList = [System.Collections.Generic.List[string]]::new()
+                        $suffixToKeys[$suffixNoExt] = $sufList
+                    }
+                    $sufList.Add($relNoExtKey)
+                    $slashIdx = $relNoExt.IndexOf('/', $slashIdx + 1)
+                }
+            } else {
+                $slashIdx = $relNoExt.IndexOf('/')
+                while ($slashIdx -ge 0) {
+                    $suffixNoExt = $relNoExt.Substring($slashIdx + 1)
+                    [void]$validTargets.Add($suffixNoExt)
+                    [void]$validTargets.Add($suffixNoExt + '.md')
+                    $slashIdx = $relNoExt.IndexOf('/', $slashIdx + 1)
+                }
+            }
+        } else {
+            $slashIdx = $relPath.IndexOf('/')
+            while ($slashIdx -ge 0) {
+                [void]$validTargets.Add($relPath.Substring($slashIdx + 1))
+                $slashIdx = $relPath.IndexOf('/', $slashIdx + 1)
             }
         }
     }
@@ -394,18 +402,44 @@ if (Test-Path -LiteralPath (Join-Path $vaultRoot '.git')) {
     } else {
         Push-Location -LiteralPath $vaultRoot
         try {
-            $insideRes = (& $git rev-parse --is-inside-work-tree 2>$null | Out-String).Trim()
-            $insideExit = $LASTEXITCODE
-            if ($insideExit -ne 0 -or $insideRes -ne 'true') {
-                $statusExit = 1
-                $statusOut = @('Folder contains .git, but is not a valid Git working tree.')
+            $statusOut = & $git status --porcelain=v2 --branch 2>&1
+            $statusExit = $LASTEXITCODE
+            $curBranch = ''
+            $upstream = ''
+            $abRaw = ''
+            $abExit = 1
+            $dirtyCount = 0
+
+            if ($statusExit -eq 0) {
+                $targetRef = "$Remote/$Branch"
+                foreach ($line in $statusOut) {
+                    $s = if ($null -ne $line) { $line.ToString() } else { '' }
+                    if (-not $s) { continue }
+                    if ($s.StartsWith('# branch.head ', [System.StringComparison]::Ordinal)) {
+                        $curBranch = $s.Substring(14).Trim()
+                    } elseif ($s.StartsWith('# branch.upstream ', [System.StringComparison]::Ordinal)) {
+                        $upstream = $s.Substring(18).Trim()
+                    } elseif ($s.StartsWith('# branch.ab ', [System.StringComparison]::Ordinal)) {
+                        $abLine = $s.Substring(12).Trim()
+                        if ($abLine -match '^\+(\d+)\s+-(\d+)$') {
+                            $abRaw = "$($Matches[1]) $($Matches[2])"
+                        }
+                    } elseif (-not $s.StartsWith('# ', [System.StringComparison]::Ordinal)) {
+                        if ($s.Trim()) { $dirtyCount++ }
+                    }
+                }
+                if (-not $curBranch -or $curBranch -eq '(detached)') { $curBranch = '(detached)' }
+                if ($upstream -eq $targetRef -and $abRaw) {
+                    $abExit = 0
+                } else {
+                    $abRaw = (& $git rev-list --left-right --count "HEAD...$targetRef" 2>$null | Out-String).Trim()
+                    $abExit = $LASTEXITCODE
+                }
             } else {
-                $statusOut = & $git status --short 2>&1
-                $statusExit = $LASTEXITCODE
-                $curBranch = (& $git branch --show-current 2>$null | Out-String).Trim()
-                if (-not $curBranch) { $curBranch = '(detached)' }
-                $abRaw = (& $git rev-list --left-right --count "HEAD...$Remote/$Branch" 2>$null | Out-String).Trim()
-                $abExit = $LASTEXITCODE
+                $errJoined = (($statusOut | ForEach-Object { $_.ToString() }) -join ' ').Trim()
+                if ($errJoined -match 'not a git repository') {
+                    $statusOut = @('Folder contains .git, but is not a valid Git working tree.')
+                }
             }
         } finally {
             Pop-Location
@@ -415,14 +449,13 @@ if (Test-Path -LiteralPath (Join-Path $vaultRoot '.git')) {
             $errMsg = (($statusOut | ForEach-Object { $_.ToString() }) -join ' ').Trim()
             Write-Host "[WARN] Git status failed: $errMsg"
         } else {
-            $dirty = @($statusOut | Where-Object { $_ -and $_.ToString().Trim() })
             $abText = if ($abExit -eq 0 -and $abRaw -match '^(\d+)\s+(\d+)$') {
                 "ahead $($Matches[1]) / behind $($Matches[2])"
             } else {
                 'no upstream'
             }
             $bStatus = if ($curBranch -eq $Branch) { 'PASS' } else { $warns++; 'WARN' }
-            Write-Host "[$bStatus] Git branch: $curBranch | Uncommitted: $($dirty.Count) | vs $Remote/$Branch : $abText"
+            Write-Host "[$bStatus] Git branch: $curBranch | Uncommitted: $dirtyCount | vs $Remote/$Branch : $abText"
         }
     }
 } else {

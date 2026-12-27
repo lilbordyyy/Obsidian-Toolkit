@@ -471,6 +471,39 @@ exit /b 0
         Assert-Contains $res.Output 'not a valid Git working tree'
         Assert-True ($res.Output.IndexOf('NativeCommandError', [System.StringComparison]::Ordinal) -lt 0) 'Raw NativeCommandError leaked!'
     }
+
+    Invoke-Test 'VaultHealth: case-insensitive suffix/basename collisions and attachment suffixes' {
+        $vault = Join-Path $tempRoot 'vault-suffix-collisions'
+        Write-Utf8NoBom (Join-Path $vault 'index.md') '[[a/shared]] [[b/shared.md]] [[sub/pic.png]] [[SHARED]]'
+        Write-Utf8NoBom (Join-Path $vault 'Dir1\A\Shared.md') 'One'
+        Write-Utf8NoBom (Join-Path $vault 'Dir2\B\Shared.md') 'Two'
+        Write-Utf8NoBom (Join-Path $vault 'Assets\Sub\pic.png') 'png'
+
+        $res = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $vault)
+        Assert-True ($res.ExitCode -eq 0) "Expected exit 0, got $($res.ExitCode): $($res.Output)"
+        Assert-Contains $res.Output '[PASS] Wikilinks: 4 checked, 0 broken'
+        Assert-Contains $res.Output '[PASS] Orphan notes: 0'
+    }
+
+    if ($hasGit) {
+        Invoke-Test 'VaultHealth: git porcelain v2 reports branch, dirty count, and upstream' {
+            $bare = Join-Path $tempRoot 'vh-remote.git'
+            $work = Join-Path $tempRoot 'vh-work'
+            [void](Invoke-TestGit @('init', '--bare', '-b', 'main', $bare))
+            [void](Invoke-TestGit @('clone', $bare, $work))
+            [void](Invoke-TestGit @('-C', $work, 'config', 'user.name', 'Test User'))
+            [void](Invoke-TestGit @('-C', $work, 'config', 'user.email', 'test@example.com'))
+            Write-Utf8NoBom (Join-Path $work 'index.md') 'hi'
+            [void](Invoke-TestGit @('-C', $work, 'add', '-A'))
+            [void](Invoke-TestGit @('-C', $work, 'commit', '-m', 'init'))
+            [void](Invoke-TestGit @('-C', $work, 'push', '-u', 'origin', 'main'))
+            Write-Utf8NoBom (Join-Path $work 'dirty.md') 'new'
+
+            $res = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $work, '-SkipLinks', '-SkipOrphans')
+            Assert-True ($res.ExitCode -eq 0) "Expected exit 0, got $($res.ExitCode): $($res.Output)"
+            Assert-Contains $res.Output '[PASS] Git branch: main | Uncommitted: 1 | vs origin/main : ahead 0 / behind 0'
+        }
+    }
 } finally {
     if (Test-Path -LiteralPath $tempRoot) {
         Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
