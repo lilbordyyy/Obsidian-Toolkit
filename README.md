@@ -9,7 +9,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-161B22?style=flat-square&labelColor=0D1117)](https://github.com/lilbordyyy/Obsidian-Tools-for-Windows#quick-start)
 [![License](https://img.shields.io/badge/License-MIT-161B22?style=flat-square&labelColor=0D1117)](LICENSE)
 
-<p><a href="#quick-start">Quick Start</a> · <a href="#guides">Guides</a> · <a href="https://github.com/lilbordyyy/Obsidian-Tools-for-Windows/releases">Releases</a></p>
+<p><a href="#quick-start">Quick Start</a> · <a href="#faq">FAQ</a> · <a href="#guides">Guides</a> · <a href="https://github.com/lilbordyyy/Obsidian-Tools-for-Windows/releases">Releases</a></p>
 
 <img src="docs/hero-preview.svg" width="860" alt="Obsidian Tools for Windows menu and vault health check output">
 
@@ -43,6 +43,27 @@ Extract this folder into a **permanent location** (for example `C:\Tools\Obsidia
 Each folder also has its own `README.md` if you want to run a script directly.
 
 ## Guides
+
+<a id="faq"></a>
+<details>
+<summary><strong>FAQ</strong></summary>
+
+**What does this tool do?**
+Adds a right-click converter for PDF/Word/Excel/PowerPoint files to Markdown, backs up your Obsidian vault to GitHub every hour, and checks your vault for broken links or oversized files.
+
+**Do I need admin rights or coding skills?**
+No. Everything runs under your own Windows account using the `Start-Setup.cmd` menu.
+
+**Why did Windows show a security warning when I opened `Start-Setup.cmd`?**
+The scripts are open source and not digitally signed, so Windows SmartScreen warns on downloaded ZIPs. Right-click the ZIP, open Properties, check Unblock, and extract it first.
+
+**Does this upload my private notes anywhere?**
+Only if you turn on the hourly GitHub backup tool, which pushes to your own GitHub repo (make it Private for personal vaults). The other two tools stay 100% on your PC.
+
+**How do I undo or remove it?**
+Open `Start-Setup.cmd` and pick the Uninstall option for each tool, then delete the folder.
+
+</details>
 
 <details>
 <summary><strong>Git / PowerShell Setup & Sample Output</strong></summary>
