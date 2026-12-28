@@ -172,6 +172,7 @@ if (Test-Path -LiteralPath $obsidianDir -PathType Container) {
 if (-not $SkipLinks -or -not $SkipOrphans) {
     $ordIgnore = [System.StringComparer]::OrdinalIgnoreCase
     $validTargets = [System.Collections.Generic.HashSet[string]]::new($ordIgnore)
+    $exactVaultTargets = [System.Collections.Generic.HashSet[string]]::new($ordIgnore)
     $incoming = [System.Collections.Generic.Dictionary[string, int]]::new($ordIgnore)
     $noteMeta = [System.Collections.Generic.List[object]]::new($mdFiles.Count)
     $baseToKeys = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[string]]]::new($ordIgnore)
@@ -181,19 +182,24 @@ if (-not $SkipLinks -or -not $SkipOrphans) {
     foreach ($vf in $allVaultFiles) {
         $relPath = $vf.FullName.Substring($rootPrefixLen).Replace('\', '/')
         [void]$validTargets.Add($relPath)
+        [void]$exactVaultTargets.Add($relPath)
         [void]$validTargets.Add($vf.Name)
 
         if ($vf.Extension -ieq '.md') {
             $relNoExt = $relPath.Substring(0, $relPath.Length - 3)
             $relNoExtKey = $relNoExt.ToLowerInvariant()
             $baseName = $vf.BaseName
+            $lastSlash = $relPath.LastIndexOf('/')
+            $parentParts = if ($lastSlash -gt 0) { $relPath.Substring(0, $lastSlash).Split('/') } else { @() }
             [void]$validTargets.Add($relNoExt)
+            [void]$exactVaultTargets.Add($relNoExt)
             [void]$validTargets.Add($baseName)
             $incoming[$relNoExtKey] = 0
             $noteMeta.Add([PSCustomObject]@{
-                File     = $vf
-                RelPath  = $relPath
-                RelNoExt = $relNoExtKey
+                File        = $vf
+                RelPath     = $relPath
+                RelNoExt    = $relNoExtKey
+                ParentParts = $parentParts
             })
 
             if ($buildOrphanIndex) {
@@ -277,16 +283,65 @@ if (-not $SkipLinks -or -not $SkipOrphans) {
                 $target = $target.Substring(0, $hashIdx)
             }
             $target = $target.Trim().Replace('\', '/')
-            while ($target.StartsWith('./', $ord)) {
-                $target = $target.Substring(2)
-            }
-            $target = $target.TrimStart('/')
             if ($target.Length -eq 0) { continue }
             if ($target.StartsWith('http://', [System.StringComparison]::OrdinalIgnoreCase) -or $target.StartsWith('https://', [System.StringComparison]::OrdinalIgnoreCase)) { continue }
             $openBrace = $target.IndexOf('{{', $ord)
             if ($openBrace -ge 0 -and $target.IndexOf('}}', $openBrace + 2, $ord) -ge 0) { continue }
             $openTemplater = $target.IndexOf('<%', $ord)
             if ($openTemplater -ge 0 -and $target.IndexOf('%>', $openTemplater + 2, $ord) -ge 0) { continue }
+
+            $isRelative = ($target -eq '.') -or ($target -eq '..') -or
+                $target.StartsWith('./', $ord) -or $target.StartsWith('../', $ord) -or
+                ($target.IndexOf('/./', $ord) -ge 0) -or ($target.IndexOf('/../', $ord) -ge 0) -or
+                $target.EndsWith('/.', $ord) -or $target.EndsWith('/..', $ord)
+
+            if ($isRelative) {
+                $checkedLinks++
+                $resolvedTarget = $null
+                if (-not $target.EndsWith('/', $ord)) {
+                    $parts = New-Object 'System.Collections.Generic.List[string]'
+                    if (-not $target.StartsWith('/', $ord)) {
+                        foreach ($pp in $n.ParentParts) {
+                            $parts.Add($pp)
+                        }
+                    }
+                    $escapedRoot = $false
+                    foreach ($seg in $target.Split('/')) {
+                        if ($seg.Length -eq 0 -or $seg -eq '.') {
+                            continue
+                        }
+                        if ($seg -eq '..') {
+                            if ($parts.Count -eq 0) {
+                                $escapedRoot = $true
+                                break
+                            }
+                            $parts.RemoveAt($parts.Count - 1)
+                        } else {
+                            $parts.Add($seg)
+                        }
+                    }
+                    if (-not $escapedRoot -and $parts.Count -gt 0) {
+                        $resolvedTarget = [string]::Join('/', $parts.ToArray())
+                    }
+                }
+
+                $exists = ($null -ne $resolvedTarget) -and $exactVaultTargets.Contains($resolvedTarget)
+                if (-not $exists) {
+                    $brokenLinks.Add("$($n.RelPath) -> [[$rawLink]]")
+                } elseif (-not $SkipOrphans) {
+                    $targetLower = $resolvedTarget.ToLowerInvariant()
+                    $targetNoExt = if ($targetLower.EndsWith('.md')) {
+                        $targetLower.Substring(0, $targetLower.Length - 3)
+                    } else { $targetLower }
+                    if ($incoming.ContainsKey($targetNoExt) -and $targetNoExt -ne $n.RelNoExt) {
+                        $incoming[$targetNoExt]++
+                    }
+                }
+                continue
+            }
+
+            $target = $target.TrimStart('/')
+            if ($target.Length -eq 0) { continue }
 
             $checkedLinks++
             $targetLower = $target.ToLowerInvariant()

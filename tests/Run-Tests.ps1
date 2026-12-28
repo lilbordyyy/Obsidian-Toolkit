@@ -655,6 +655,35 @@ exit /b 0
         Assert-Contains $res.Output '[PASS] Orphan notes: 0'
     }
 
+    Register-Test 'VaultHealth: resolves relative ./ and ../ wikilinks and disambiguates sibling orphans' {
+        $vaultOk = Join-Path $tempRoot 'vault-rel-ok'
+        Write-Utf8NoBom (Join-Path $vaultOk 'Home.md') '[[DirA/Note]]'
+        Write-Utf8NoBom (Join-Path $vaultOk 'DirA\Note.md') '[[../DirB/Sibling]] [[../assets/pic.png]] [[./Shared]] [[./Sub/../Note]] [[./Sub/./Leaf|Alias]]'
+        Write-Utf8NoBom (Join-Path $vaultOk 'DirA\Shared.md') '[[./Shared]]'
+        Write-Utf8NoBom (Join-Path $vaultOk 'DirB\Shared.md') '[[./Shared]]'
+        Write-Utf8NoBom (Join-Path $vaultOk 'DirB\Sibling.md') 'Reached via parent traversal.'
+        Write-Utf8NoBom (Join-Path $vaultOk 'DirA\Sub\Leaf.md') 'Leaf note.'
+        Write-Utf8NoBom (Join-Path $vaultOk 'assets\pic.png') 'png-bytes'
+
+        $resOk = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $vaultOk)
+        Assert-True ($resOk.ExitCode -eq 0) "Expected exit 0, got $($resOk.ExitCode): $($resOk.Output)"
+        Assert-Contains $resOk.Output '[PASS] Wikilinks: 8 checked, 0 broken'
+        Assert-Contains $resOk.Output '[INFO] Orphan notes: 1 (DirB/Shared.md)'
+
+        $vaultBad = Join-Path $tempRoot 'vault-rel-bad'
+        Write-Utf8NoBom (Join-Path $vaultBad 'Home.md') '[[DirA/Note]] [[./OnlyInOtherDir]]'
+        Write-Utf8NoBom (Join-Path $vaultBad 'DirA\Note.md') '[[./OnlyInOtherDir]] [[../../OutsideVault]]'
+        Write-Utf8NoBom (Join-Path $vaultBad 'DirB\OnlyInOtherDir.md') 'Exists only in DirB.'
+
+        $resBad = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $vaultBad)
+        Assert-True ($resBad.ExitCode -eq 0) "Expected exit 0, got $($resBad.ExitCode): $($resBad.Output)"
+        Assert-Contains $resBad.Output '[WARN] Broken wikilinks: 3'
+        Assert-Contains $resBad.Output 'Home.md -> [[./OnlyInOtherDir]]'
+        Assert-Contains $resBad.Output 'DirA/Note.md -> [[./OnlyInOtherDir]]'
+        Assert-Contains $resBad.Output 'DirA/Note.md -> [[../../OutsideVault]]'
+        Assert-Contains $resBad.Output '[INFO] Orphan notes: 1 (DirB/OnlyInOtherDir.md)'
+    }
+
     if ($hasGit) {
         Register-Test 'VaultHealth: git porcelain v2 reports branch, dirty count, and upstream' {
             $bare = Join-Path $tempRoot 'vh-remote.git'
