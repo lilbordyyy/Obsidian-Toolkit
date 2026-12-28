@@ -340,6 +340,48 @@ Links: [[Sub/DeepNote]] [[DeepNote\|Alias]] [[image.png]] [[Note#Heading]] [[{{d
             Assert-True ($r2.ExitCode -eq 0) "Detached HEAD guard failed: $($r2.Output)"
             Assert-Contains $r2.Output 'SKIP: Detached HEAD'
         }
+
+        Register-Test 'GitSync: sets GCM_INTERACTIVE=never for git commands and restores prior env' {
+            $bare = Join-Path $tempRoot 'sync-gcm.git'
+            $work = Join-Path $tempRoot 'sync-gcm-work'
+            $logFile = Join-Path $tempRoot 'sync-gcm.log'
+            $envCapture = Join-Path $tempRoot 'sync-gcm-env.txt'
+            $envCapturePosix = $envCapture.Replace('\', '/')
+
+            $g = Invoke-TestGit @('init', '--bare', '-b', 'main', $bare)
+            Assert-True ($g.ExitCode -eq 0) "git init --bare failed: $($g.Output)"
+            $g = Invoke-TestGit @('clone', $bare, $work)
+            Assert-True ($g.ExitCode -eq 0) "git clone failed: $($g.Output)"
+            [void](Invoke-TestGit @('-C', $work, 'config', 'user.name', 'Test User'))
+            [void](Invoke-TestGit @('-C', $work, 'config', 'user.email', 'test@example.com'))
+            [void](Invoke-TestGit @('-C', $work, 'checkout', '-B', 'main'))
+
+            $hookPath = Join-Path $work '.git\hooks\pre-push'
+            $hookBody = "#!/bin/sh`nprintf 'GCM_INTERACTIVE=%s\nGIT_TERMINAL_PROMPT=%s\n' `"`$GCM_INTERACTIVE`" `"`$GIT_TERMINAL_PROMPT`" > '$envCapturePosix'`nexit 0`n"
+            Write-Utf8NoBom $hookPath $hookBody
+
+            Write-Utf8NoBom (Join-Path $work 'Note1.md') 'first'
+            $wrapper = Join-Path $tempRoot 'check-gcm-restore.ps1'
+            $wrapperBody = @'
+param([string]$SyncScript, [string]$VaultPath, [string]$LogPath)
+$env:GCM_INTERACTIVE = 'always'
+& $SyncScript -VaultPath $VaultPath -Branch 'main' -Remote 'origin' -LogPath $LogPath
+Write-Output ("AFTER_SET=" + $env:GCM_INTERACTIVE)
+Remove-Item Env:GCM_INTERACTIVE -ErrorAction SilentlyContinue
+& $SyncScript -VaultPath $VaultPath -Branch 'main' -Remote 'origin' -LogPath $LogPath
+Write-Output ("AFTER_UNSET_EXISTS=" + (Test-Path Env:GCM_INTERACTIVE))
+'@
+            Write-Utf8NoBom $wrapper $wrapperBody
+
+            $r = Invoke-PsScript -ScriptPath $wrapper -Arguments @('-SyncScript', $syncScript, '-VaultPath', $work, '-LogPath', $logFile)
+            Assert-True ($r.ExitCode -eq 0) "GCM sync test failed: $($r.Output)"
+            Assert-Contains $r.Output 'AFTER_SET=always'
+            Assert-Contains $r.Output 'AFTER_UNSET_EXISTS=False'
+            Assert-True (Test-Path -LiteralPath $envCapture -PathType Leaf) 'pre-push hook did not capture Git env vars'
+            $captured = Get-Content -LiteralPath $envCapture -Raw
+            Assert-Contains $captured 'GCM_INTERACTIVE=never'
+            Assert-Contains $captured 'GIT_TERMINAL_PROMPT=0'
+        }
     } else {
         Write-Host '[SKIP] Git not available; skipping GitSync runtime tests.' -ForegroundColor Yellow
     }

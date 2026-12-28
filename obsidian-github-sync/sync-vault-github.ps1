@@ -111,6 +111,9 @@ foreach ($stateFile in @('MERGE_HEAD', 'REBASE_HEAD', 'rebase-merge', 'rebase-ap
 $prevGitPromptSet = Test-Path Env:GIT_TERMINAL_PROMPT
 $prevGitPromptVal = $env:GIT_TERMINAL_PROMPT
 $env:GIT_TERMINAL_PROMPT = '0'
+$prevGcmInteractiveSet = Test-Path Env:GCM_INTERACTIVE
+$prevGcmInteractiveVal = $env:GCM_INTERACTIVE
+$env:GCM_INTERACTIVE = 'never'
 $prevEncoding = $null
 try {
     $prevEncoding = [Console]::OutputEncoding
@@ -286,6 +289,11 @@ try {
         $env:GIT_TERMINAL_PROMPT = $prevGitPromptVal
     } else {
         Remove-Item Env:GIT_TERMINAL_PROMPT -ErrorAction SilentlyContinue
+    }
+    if ($prevGcmInteractiveSet) {
+        $env:GCM_INTERACTIVE = $prevGcmInteractiveVal
+    } else {
+        Remove-Item Env:GCM_INTERACTIVE -ErrorAction SilentlyContinue
     }
     if ($null -ne $prevEncoding) {
         try { [Console]::OutputEncoding = $prevEncoding } catch {}
