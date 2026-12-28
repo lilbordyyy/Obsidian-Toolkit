@@ -603,8 +603,10 @@ exit /b 2
         )
         Assert-True ($res.ExitCode -eq 0) "Expected exit 0, got $($res.ExitCode): $($res.Output)"
         Assert-Contains $res.Output '[WARN] Large files (>1 MB): 1'
-        Assert-Contains $res.Output 'large.bin'
-        Assert-True ($res.Output.IndexOf('small.txt', [System.StringComparison]::Ordinal) -lt 0) 'File below the threshold was reported as large.'
+        $largeLine = ($res.Output -split "\r?\n" | Where-Object { $_.IndexOf('[WARN] Large files', [System.StringComparison]::Ordinal) -ge 0 } | Select-Object -First 1)
+        Assert-True ($null -ne $largeLine) "Expected Large files output line. Output:`n$($res.Output)"
+        Assert-Contains $largeLine 'large.bin'
+        Assert-True ($largeLine.IndexOf('small.txt', [System.StringComparison]::Ordinal) -lt 0) "File below the threshold was reported as large: $largeLine"
     }
 
     Register-Test 'VaultHealth: reports missing scheduled task cleanly via Schedule.Service' {
@@ -1036,6 +1038,181 @@ exit /b 0
 
         $rBadRem = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $vault, '-Remote', '--upload-pack=x')
         Assert-True ($rBadRem.ExitCode -ne 0) 'Expected Test-VaultHealth to reject leading-hyphen -Remote'
+    }
+
+    Register-Test 'VaultHealth: standard Markdown links, embeds, URL decoding, and backlink/attachment tracking' {
+        $vault = Join-Path $tempRoot 'vault-md-links'
+        $homeMd = @'
+Valid: [Spaced Note](Notes/My%20Note.md) [Titled](Notes/My%20Note.md "Tooltip") [Section](Notes/My%20Note.md#Heading)
+Embeds: ![Chart](Assets/Q1%20Chart.png) [Spec](<Docs/Spec (v1).pdf>)
+Ignored: [Web](https://example.com/test) [Mail](mailto:test@example.com) [URI](obsidian://open?vault=demo) [Anchor](#local)
+```md
+[IgnoredFence](Nope1.md)
+```
+%%[IgnoredObs](Nope2.md)%% <!-- [IgnoredHtml](Nope3.md) --> `[IgnoredInline](Nope4.md)`
+Broken: [Missing](Notes/Missing%20File.md) ![NoImg](../outside.png)
+'@
+        Write-Utf8NoBom (Join-Path $vault 'Home.md') $homeMd
+        Write-Utf8NoBom (Join-Path $vault 'Notes\My Note.md') '[Sibling](./Sibling.md) ![RelImg](../Assets/rel.png)'
+        Write-Utf8NoBom (Join-Path $vault 'Notes\Sibling.md') 'Reached via relative Markdown link.'
+        Write-Utf8NoBom (Join-Path $vault 'Assets\Q1 Chart.png') 'png1'
+        Write-Utf8NoBom (Join-Path $vault 'Assets\rel.png') 'png2'
+        Write-Utf8NoBom (Join-Path $vault 'Docs\Spec (v1).pdf') 'pdf1'
+
+        $res = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $vault)
+        Assert-True ($res.ExitCode -eq 0) "Expected exit 0, got $($res.ExitCode): $($res.Output)"
+        Assert-Contains $res.Output '[WARN] Broken Markdown links: 2'
+        Assert-Contains $res.Output 'Notes/Missing%20File.md'
+        Assert-Contains $res.Output '../outside.png'
+        Assert-Contains $res.Output '[PASS] Orphan notes: 0'
+        Assert-Contains $res.Output '[PASS] Unused attachments: 0 (0.00 MB)'
+    }
+
+    Register-Test 'VaultHealth: unused attachments across .md and .canvas, excludes dotfiles, supports -SkipAttachments' {
+        $vault = Join-Path $tempRoot 'vault-attachments'
+        Write-Utf8NoBom (Join-Path $vault '.obsidian\plugins\demo\icon.png') 'obsidian-icon'
+        Write-Utf8NoBom (Join-Path $vault '.gitignore') '*.tmp'
+        Write-Utf8NoBom (Join-Path $vault '.hidden\secret.bin') 'dotdir-file'
+        Write-Utf8NoBom (Join-Path $vault 'Home.md') '![[used-wiki.png]] ![md](Assets/used-md.png)'
+        $canvasJson = @'
+{
+  "nodes": [
+    { "id": "1", "type": "file", "file": "Assets/used-canvas-file.pdf" },
+    { "id": "2", "type": "group", "background": "Assets/used-canvas-bg.jpg" },
+    { "id": "3", "type": "text", "text": "See ![[used-canvas-text.png]] and [Doc](Assets/used%20canvas%20md.pdf)" }
+  ],
+  "edges": []
+}
+'@
+        Write-Utf8NoBom (Join-Path $vault 'Board.canvas') $canvasJson
+        Write-Utf8NoBom (Join-Path $vault 'Assets\used-wiki.png') 'a'
+        Write-Utf8NoBom (Join-Path $vault 'Assets\used-md.png') 'b'
+        Write-Utf8NoBom (Join-Path $vault 'Assets\used-canvas-file.pdf') 'c'
+        Write-Utf8NoBom (Join-Path $vault 'Assets\used-canvas-bg.jpg') 'd'
+        Write-Utf8NoBom (Join-Path $vault 'Assets\used-canvas-text.png') 'e'
+        Write-Utf8NoBom (Join-Path $vault 'Assets\used canvas md.pdf') 'f'
+        Write-Utf8NoBom (Join-Path $vault 'Assets\unused-one.png') ('x' * 524288)
+        Write-Utf8NoBom (Join-Path $vault 'Assets\unused-two.pdf') ('y' * 524288)
+
+        $res = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $vault)
+        Assert-True ($res.ExitCode -eq 0) "Expected exit 0, got $($res.ExitCode): $($res.Output)"
+        Assert-Contains $res.Output '[WARN] Unused attachments: 2 (1.00 MB)'
+        Assert-Contains $res.Output 'Assets/unused-one.png'
+        Assert-Contains $res.Output 'Assets/unused-two.pdf'
+        Assert-True ($res.Output.IndexOf('Board.canvas', [System.StringComparison]::Ordinal) -lt 0) 'Canvas file was falsely reported as unused attachment'
+        Assert-True ($res.Output.IndexOf('.gitignore', [System.StringComparison]::Ordinal) -lt 0) 'Dotfile was falsely reported as unused attachment'
+        Assert-True ($res.Output.IndexOf('secret.bin', [System.StringComparison]::Ordinal) -lt 0) 'Dot-directory file was falsely reported as unused attachment'
+
+        $resSkip = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $vault, '-SkipAttachments')
+        Assert-True ($resSkip.ExitCode -eq 0) "Expected exit 0 with -SkipAttachments, got $($resSkip.ExitCode): $($resSkip.Output)"
+        Assert-True ($resSkip.Output.IndexOf('Unused attachments:', [System.StringComparison]::Ordinal) -lt 0) 'Unused attachments check ran despite -SkipAttachments'
+    }
+
+    Register-Test 'VaultHealth: YAML frontmatter checks valid vs malformed and supports -SkipFrontmatter' {
+        $vault = Join-Path $tempRoot 'vault-frontmatter'
+        $validNote = @'
+---
+title: "Valid Note"
+parent: "[[Home]]"
+alt_parent: '[[Home]]'
+links: ["[[Home]]", "[[Other]]"]
+summary: |
+  Multiline text referencing [[Home]] safely.
+# comment mentioning [[Home]]
+---
+Body text.
+'@
+        $unclosedNote = @'
+---
+title: Unclosed
+Body with no closing fence.
+'@
+        $tabAndDupNote = "---`r`ntags:`r`n`t- study`r`nparent: [[Home]]`r`nrelated:`r`n  - [[Home]]`r`nflow: [`"[[Home]]`", [[Home]]]`r`nTags: duplicate`r`n---`r`nBody"
+
+        Write-Utf8NoBom (Join-Path $vault 'Home.md') '[[Valid]] [[Unclosed]] [[BadProps]]'
+        Write-Utf8NoBom (Join-Path $vault 'Valid.md') $validNote
+        Write-Utf8NoBom (Join-Path $vault 'Unclosed.md') $unclosedNote
+        Write-Utf8NoBom (Join-Path $vault 'BadProps.md') $tabAndDupNote
+
+        $res = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $vault, '-OutputFormat', 'Json')
+        Assert-True ($res.ExitCode -eq 0) "Expected exit 0, got $($res.ExitCode): $($res.Output)"
+        $data = $res.Output | ConvertFrom-Json
+        Assert-True ($data.checks.frontmatter.status -eq 'WARN') "Expected WARN frontmatter status, got $($data.checks.frontmatter.status)"
+        Assert-True ($data.checks.frontmatter.checked -eq 3) "Expected 3 notes with frontmatter checked, got $($data.checks.frontmatter.checked)"
+        $issues = @($data.checks.frontmatter.issues)
+        Assert-True (@($issues | Where-Object { $_.path -eq 'Valid.md' }).Count -eq 0) "Valid.md had false-positive frontmatter issues: $($res.Output)"
+        Assert-True (@($issues | Where-Object { $_.path -eq 'Unclosed.md' -and $_.reason -match 'unclosed' }).Count -eq 1) 'Expected unclosed fence issue on Unclosed.md'
+        Assert-True (@($issues | Where-Object { $_.path -eq 'BadProps.md' -and $_.reason -match 'tab indentation' }).Count -eq 1) 'Expected tab indentation issue on BadProps.md'
+        Assert-True (@($issues | Where-Object { $_.path -eq 'BadProps.md' -and $_.reason -match 'unquoted bare wikilink' }).Count -eq 3) "Expected 3 unquoted bare wikilink issues on BadProps.md, got $(@($issues | Where-Object { $_.path -eq 'BadProps.md' -and $_.reason -match 'unquoted bare wikilink' }).Count)"
+        Assert-True (@($issues | Where-Object { $_.path -eq 'BadProps.md' -and $_.reason -match 'duplicate top-level key' }).Count -eq 1) 'Expected duplicate top-level key issue on BadProps.md'
+
+        $resSkip = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $vault, '-SkipFrontmatter', '-OutputFormat', 'Json')
+        Assert-True ($resSkip.ExitCode -eq 0) "Expected exit 0 with -SkipFrontmatter, got $($resSkip.ExitCode)"
+        $skipData = $resSkip.Output | ConvertFrom-Json
+        Assert-True ($skipData.checks.frontmatter.status -eq 'SKIP') "Expected SKIP frontmatter status, got $($skipData.checks.frontmatter.status)"
+    }
+
+    Register-Test 'VaultHealth: ambiguous bare wikilinks warn while path-qualified links stay clean' {
+        $vault = Join-Path $tempRoot 'vault-ambiguous'
+        Write-Utf8NoBom (Join-Path $vault 'Home.md') '[[Shared]] [[Shared|Alias]] [[DirA/Shared]] [[DirB/Shared.md]] [[Unique]]'
+        Write-Utf8NoBom (Join-Path $vault 'DirA\Shared.md') 'A'
+        Write-Utf8NoBom (Join-Path $vault 'DirB\Shared.md') 'B'
+        Write-Utf8NoBom (Join-Path $vault 'Unique.md') 'U'
+
+        $res = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $vault, '-OutputFormat', 'Json')
+        Assert-True ($res.ExitCode -eq 0) "Expected exit 0, got $($res.ExitCode): $($res.Output)"
+        $data = $res.Output | ConvertFrom-Json
+        Assert-True ($data.checks.ambiguousWikilinks.status -eq 'WARN') 'Expected WARN for ambiguous wikilinks'
+        $amb = @($data.checks.ambiguousWikilinks.items)
+        Assert-True ($amb.Count -eq 2) "Expected 2 ambiguous bare links, got $($amb.Count)"
+        Assert-True (@($amb[0].matches).Count -eq 2) 'Expected 2 matching candidate notes'
+    }
+
+    Register-Test 'VaultHealth: -ReportPath writes full checklist without overwrite unless -Force, and -OutputFormat Json preserves exit codes' {
+        $vault = Join-Path $tempRoot 'vault-exports'
+        $reportFile = Join-Path $tempRoot 'reports\health-report.md'
+        Write-Utf8NoBom (Join-Path $vault '.obsidian\app.json') '{}'
+        Write-Utf8NoBom (Join-Path $vault 'Home.md') '[[Miss1]] [[Miss2]] [[Miss3]] [[Miss4]] [[Miss5]] [[Miss6]] [[Miss7]] [BadMd](gone.md) [[Dup]]'
+        Write-Utf8NoBom (Join-Path $vault 'Dir1\Dup.md') 'One'
+        Write-Utf8NoBom (Join-Path $vault 'Dir2\Dup.md') 'Two'
+        Write-Utf8NoBom (Join-Path $vault 'Orphan.md') 'Alone'
+        Write-Utf8NoBom (Join-Path $vault 'Assets\spare.png') 'img'
+
+        # First export creates full untruncated report + JSON output
+        $r1 = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $vault, '-ReportPath', $reportFile, '-OutputFormat', 'Json')
+        Assert-True ($r1.ExitCode -eq 0) "Expected exit 0, got $($r1.ExitCode): $($r1.Output)"
+        $j1 = $r1.Output | ConvertFrom-Json
+        Assert-True ($j1.overall -eq 'PASS') "Expected overall PASS, got $($j1.overall)"
+        Assert-True (@($j1.checks.wikilinks.broken).Count -eq 7) "Expected all 7 broken wikilinks in JSON, got $(@($j1.checks.wikilinks.broken).Count)"
+        Assert-True (Test-Path -LiteralPath $reportFile -PathType Leaf) 'Report file was not created'
+
+        $reportText = Get-Content -LiteralPath $reportFile -Raw -Encoding UTF8
+        Assert-Contains $reportText '# Vault Health Report'
+        Assert-Contains $reportText '- [ ] [[Home]] -> `[[Miss7]]`'
+        Assert-Contains $reportText '- [ ] [[Home]] -> `[BadMd](gone.md)`'
+        Assert-Contains $reportText '- [ ] [[Assets/spare.png]]'
+        Assert-Contains $reportText '- [ ] [[Orphan]]'
+
+        # Existing report without -Force must fail and preserve original content
+        Write-Utf8NoBom $reportFile 'DO NOT OVERWRITE'
+        $r2 = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $vault, '-ReportPath', $reportFile)
+        Assert-True ($r2.ExitCode -eq 1) "Expected exit 1 when report exists without -Force, got $($r2.ExitCode)"
+        Assert-Contains $r2.Output 'already exists'
+        Assert-Contains (Get-Content -LiteralPath $reportFile -Raw -Encoding UTF8) 'DO NOT OVERWRITE'
+
+        # Existing report with -Force overwrites cleanly
+        $r3 = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $vault, '-ReportPath', $reportFile, '-Force')
+        Assert-True ($r3.ExitCode -eq 0) "Expected exit 0 with -Force, got $($r3.ExitCode): $($r3.Output)"
+        Assert-Contains (Get-Content -LiteralPath $reportFile -Raw -Encoding UTF8) '# Vault Health Report'
+
+        # JSON mode preserves exit 1 on failure (corrupt .obsidian JSON)
+        Write-Utf8NoBom (Join-Path $vault '.obsidian\corrupt.json') '{broken'
+        $r4 = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $vault, '-OutputFormat', 'Json')
+        Assert-True ($r4.ExitCode -eq 1) "Expected exit 1 on corrupt JSON in JSON mode, got $($r4.ExitCode)"
+        $j4 = $r4.Output | ConvertFrom-Json
+        Assert-True ($j4.overall -eq 'ATTENTION') "Expected ATTENTION, got $($j4.overall)"
+        Assert-True ($j4.fails -eq 1) "Expected 1 fail, got $($j4.fails)"
+        Assert-True (@($j4.checks.obsidianJson.invalid).Count -eq 1) 'Expected corrupt.json in JSON invalid list'
     }
 
     Register-Test 'Drive-root D:/ normalization parity across sync, install-hourly-task, and Test-VaultHealth' {
