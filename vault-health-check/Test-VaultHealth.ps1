@@ -33,14 +33,31 @@ function Find-Git {
     return $null
 }
 
+$script:JsonDocType = 'System.Text.Json.JsonDocument' -as [type]
+if ($null -eq $script:JsonDocType) {
+    $script:JsonDocType = 'System.Text.Json.JsonDocument, System.Text.Json' -as [type]
+}
+
 function Test-JsonText {
     param([string]$RawText)
     if ([string]::IsNullOrWhiteSpace($RawText)) { return $false }
+    $jsonDocType = $script:JsonDocType
+    if ($null -ne $jsonDocType) {
+        $doc = $null
+        try {
+            $doc = $jsonDocType::Parse($RawText)
+            return $true
+        } catch {
+            return $false
+        } finally {
+            if ($null -ne $doc) { $doc.Dispose() }
+        }
+    }
     try {
         ConvertFrom-Json -InputObject $RawText -ErrorAction Stop | Out-Null
         return $true
     } catch {
-        # Fallback for Windows PowerShell 5.1 default 2 MB JavaScriptSerializer limit
+        # Fallback for Windows PowerShell 5.1 default 2 MB limit and case-differing keys
         try {
             Add-Type -AssemblyName System.Web.Extensions -ErrorAction Stop
             $serializer = New-Object System.Web.Script.Serialization.JavaScriptSerializer
