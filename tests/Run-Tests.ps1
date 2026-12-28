@@ -382,6 +382,40 @@ Write-Output ("AFTER_UNSET_EXISTS=" + (Test-Path Env:GCM_INTERACTIVE))
             Assert-Contains $captured 'GCM_INTERACTIVE=never'
             Assert-Contains $captured 'GIT_TERMINAL_PROMPT=0'
         }
+
+        Register-Test 'GitSync: skips unmerged conflict entries even without MERGE_HEAD' {
+            $repo = Join-Path $tempRoot 'sync-unmerged'
+            $logFile = Join-Path $tempRoot 'sync-unmerged.log'
+            New-Item -ItemType Directory -Force -Path $repo | Out-Null
+            [void](Invoke-TestGit @('-C', $repo, 'init', '-b', 'main'))
+            [void](Invoke-TestGit @('-C', $repo, 'config', 'user.name', 'Test User'))
+            [void](Invoke-TestGit @('-C', $repo, 'config', 'user.email', 'test@example.com'))
+            Write-Utf8NoBom (Join-Path $repo 'Conflict.md') 'base'
+            [void](Invoke-TestGit @('-C', $repo, 'add', '-A'))
+            [void](Invoke-TestGit @('-C', $repo, 'commit', '-m', 'init'))
+
+            Write-Utf8NoBom (Join-Path $repo 'Conflict.md') 'stashed change'
+            $gStash = Invoke-TestGit @('-C', $repo, 'stash', 'push', '-m', 'conflict-test')
+            Assert-True ($gStash.ExitCode -eq 0) "git stash push failed: $($gStash.Output)"
+
+            Write-Utf8NoBom (Join-Path $repo 'Conflict.md') 'committed change'
+            [void](Invoke-TestGit @('-C', $repo, 'add', '-A'))
+            [void](Invoke-TestGit @('-C', $repo, 'commit', '-m', 'main change'))
+
+            $gPop = Invoke-TestGit @('-C', $repo, 'stash', 'pop')
+            Assert-True ($gPop.ExitCode -ne 0) 'Expected git stash pop to hit a merge conflict'
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $repo '.git\MERGE_HEAD'))) 'Expected no MERGE_HEAD after stash pop conflict'
+
+            $countBefore = (Invoke-TestGit @('-C', $repo, 'rev-list', '--count', 'HEAD')).Output.Trim()
+            $r = Invoke-PsScript -ScriptPath $syncScript -Arguments @('-VaultPath', $repo, '-LogPath', $logFile)
+            Assert-True ($r.ExitCode -eq 0) "Unmerged conflict guard failed: $($r.Output)"
+            Assert-Contains $r.Output 'SKIP: Unmerged Git conflict(s) detected (1 file(s)).'
+
+            $countAfter = (Invoke-TestGit @('-C', $repo, 'rev-list', '--count', 'HEAD')).Output.Trim()
+            Assert-True ($countBefore -eq $countAfter) "Sync committed despite unmerged conflict ($countBefore -> $countAfter)"
+            $unmerged = (Invoke-TestGit @('-C', $repo, 'ls-files', '-u')).Output.Trim()
+            Assert-True ($unmerged.Length -gt 0) 'Unmerged index entries were unexpectedly cleared/staged'
+        }
     } else {
         Write-Host '[SKIP] Git not available; skipping GitSync runtime tests.' -ForegroundColor Yellow
     }
@@ -530,6 +564,30 @@ exit /b 0
         Assert-True ($res.ExitCode -eq 1) "Expected exit 1 on 0-byte output, got $($res.ExitCode): $($res.Output)"
         Assert-Contains $res.Output 'empty file'
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $workDir 'empty.md'))) '0-byte output empty.md was not cleaned up!'
+    }
+
+    Register-Test 'ConvertToMarkdown: cleans up reserved .md file when Process.Start throws' {
+        $fakeBin = Join-Path $tempRoot 'fake-badstart-bin'
+        $workDir = Join-Path $tempRoot 'docs-badstart'
+        New-Item -ItemType Directory -Force -Path $fakeBin, $workDir | Out-Null
+
+        Write-Utf8NoBom (Join-Path $fakeBin 'markitdown.exe') 'not a valid executable'
+        $newPath = "$fakeBin;$env:PATH"
+
+        $inputFile = Join-Path $workDir 'badstart.pdf'
+        Write-Utf8NoBom $inputFile 'fake-pdf'
+        $res1 = Invoke-PsScript -ScriptPath $convertScript -Arguments @('-InputPath', $inputFile, '-NoPopup') -EnvOverrides @{ PATH = $newPath }
+        Assert-True ($res1.ExitCode -eq 1) "Expected exit 1 when Process.Start throws, got $($res1.ExitCode): $($res1.Output)"
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $workDir 'badstart.md'))) 'Reserved badstart.md was not cleaned up!'
+
+        $existingInput = Join-Path $workDir 'existing.pdf'
+        $existingMd = Join-Path $workDir 'existing.md'
+        Write-Utf8NoBom $existingInput 'fake-pdf'
+        Write-Utf8NoBom $existingMd 'keep me'
+        $res2 = Invoke-PsScript -ScriptPath $convertScript -Arguments @('-InputPath', $existingInput, '-NoPopup') -EnvOverrides @{ PATH = $newPath }
+        Assert-True ($res2.ExitCode -eq 1) "Expected exit 1 when Process.Start throws, got $($res2.ExitCode): $($res2.Output)"
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $workDir 'existing-1.md'))) 'Reserved existing-1.md was not cleaned up!'
+        Assert-Contains (Get-Content -LiteralPath $existingMd -Raw) 'keep me' 'Existing existing.md was modified!'
     }
 
     Register-Test 'Installers & uninstallers support -WhatIf safely' {
