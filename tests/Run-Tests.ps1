@@ -524,6 +524,30 @@ exit /b 0
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $workDir 'empty.md'))) '0-byte output empty.md was not cleaned up!'
     }
 
+    Register-Test 'ConvertToMarkdown: cleans up reserved .md file when Process.Start throws' {
+        $fakeBin = Join-Path $tempRoot 'fake-badstart-bin'
+        $workDir = Join-Path $tempRoot 'docs-badstart'
+        New-Item -ItemType Directory -Force -Path $fakeBin, $workDir | Out-Null
+
+        Write-Utf8NoBom (Join-Path $fakeBin 'markitdown.exe') 'not a valid executable'
+        $newPath = "$fakeBin;$env:PATH"
+
+        $inputFile = Join-Path $workDir 'badstart.pdf'
+        Write-Utf8NoBom $inputFile 'fake-pdf'
+        $res1 = Invoke-PsScript -ScriptPath $convertScript -Arguments @('-InputPath', $inputFile, '-NoPopup') -EnvOverrides @{ PATH = $newPath }
+        Assert-True ($res1.ExitCode -eq 1) "Expected exit 1 when Process.Start throws, got $($res1.ExitCode): $($res1.Output)"
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $workDir 'badstart.md'))) 'Reserved badstart.md was not cleaned up!'
+
+        $existingInput = Join-Path $workDir 'existing.pdf'
+        $existingMd = Join-Path $workDir 'existing.md'
+        Write-Utf8NoBom $existingInput 'fake-pdf'
+        Write-Utf8NoBom $existingMd 'keep me'
+        $res2 = Invoke-PsScript -ScriptPath $convertScript -Arguments @('-InputPath', $existingInput, '-NoPopup') -EnvOverrides @{ PATH = $newPath }
+        Assert-True ($res2.ExitCode -eq 1) "Expected exit 1 when Process.Start throws, got $($res2.ExitCode): $($res2.Output)"
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $workDir 'existing-1.md'))) 'Reserved existing-1.md was not cleaned up!'
+        Assert-Contains (Get-Content -LiteralPath $existingMd -Raw) 'keep me' 'Existing existing.md was modified!'
+    }
+
     Register-Test 'Installers & uninstallers support -WhatIf safely' {
         $r1 = Invoke-PsScript -ScriptPath $installMenuScript -Arguments @('-WhatIf')
         Assert-True ($r1.ExitCode -eq 0) "install-context-menu -WhatIf failed: $($r1.Output)"

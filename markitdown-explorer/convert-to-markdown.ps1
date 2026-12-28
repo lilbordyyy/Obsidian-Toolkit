@@ -79,6 +79,7 @@ try {
     }
 
     $proc = $null
+    $succeeded = $false
     try {
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         if ($markitdown.EndsWith('.cmd', [System.StringComparison]::OrdinalIgnoreCase) -or $markitdown.EndsWith('.bat', [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -112,28 +113,23 @@ try {
             } catch {
                 try { $proc.Kill() } catch {}
             }
-            if (Test-Path -LiteralPath $outputPath -PathType Leaf) {
-                Remove-Item -LiteralPath $outputPath -Force -ErrorAction SilentlyContinue
-            }
             throw "markitdown timed out after ${TimeoutSeconds}s and was stopped."
         }
         $proc.WaitForExit()
         $exitCode = $proc.ExitCode
         $detail = ($stderrTask.Result + "`n" + $stdoutTask.Result).Trim()
+        if ($exitCode -ne 0) {
+            throw "markitdown failed (exit code $exitCode).`n$detail"
+        }
+        if (-not (Test-Path -LiteralPath $outputPath -PathType Leaf) -or (Get-Item -LiteralPath $outputPath).Length -eq 0) {
+            throw "markitdown produced no output (empty file) for: $InputPath"
+        }
+        $succeeded = $true
     } finally {
         if ($null -ne $proc) { $proc.Dispose() }
-    }
-    if ($exitCode -ne 0) {
-        if (Test-Path -LiteralPath $outputPath -PathType Leaf) {
+        if ($reserved -and -not $succeeded -and (Test-Path -LiteralPath $outputPath -PathType Leaf)) {
             Remove-Item -LiteralPath $outputPath -Force -ErrorAction SilentlyContinue
         }
-        throw "markitdown failed (exit code $exitCode).`n$detail"
-    }
-    if (-not (Test-Path -LiteralPath $outputPath -PathType Leaf) -or (Get-Item -LiteralPath $outputPath).Length -eq 0) {
-        if (Test-Path -LiteralPath $outputPath -PathType Leaf) {
-            Remove-Item -LiteralPath $outputPath -Force -ErrorAction SilentlyContinue
-        }
-        throw "markitdown produced no output (empty file) for: $InputPath"
     }
 } catch {
     Show-ErrorPopup $_.Exception.Message
