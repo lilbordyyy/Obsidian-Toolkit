@@ -340,6 +340,40 @@ Links: [[Sub/DeepNote]] [[DeepNote\|Alias]] [[image.png]] [[Note#Heading]] [[{{d
             Assert-True ($r2.ExitCode -eq 0) "Detached HEAD guard failed: $($r2.Output)"
             Assert-Contains $r2.Output 'SKIP: Detached HEAD'
         }
+
+        Register-Test 'GitSync: skips unmerged conflict entries even without MERGE_HEAD' {
+            $repo = Join-Path $tempRoot 'sync-unmerged'
+            $logFile = Join-Path $tempRoot 'sync-unmerged.log'
+            New-Item -ItemType Directory -Force -Path $repo | Out-Null
+            [void](Invoke-TestGit @('-C', $repo, 'init', '-b', 'main'))
+            [void](Invoke-TestGit @('-C', $repo, 'config', 'user.name', 'Test User'))
+            [void](Invoke-TestGit @('-C', $repo, 'config', 'user.email', 'test@example.com'))
+            Write-Utf8NoBom (Join-Path $repo 'Conflict.md') 'base'
+            [void](Invoke-TestGit @('-C', $repo, 'add', '-A'))
+            [void](Invoke-TestGit @('-C', $repo, 'commit', '-m', 'init'))
+
+            Write-Utf8NoBom (Join-Path $repo 'Conflict.md') 'stashed change'
+            $gStash = Invoke-TestGit @('-C', $repo, 'stash', 'push', '-m', 'conflict-test')
+            Assert-True ($gStash.ExitCode -eq 0) "git stash push failed: $($gStash.Output)"
+
+            Write-Utf8NoBom (Join-Path $repo 'Conflict.md') 'committed change'
+            [void](Invoke-TestGit @('-C', $repo, 'add', '-A'))
+            [void](Invoke-TestGit @('-C', $repo, 'commit', '-m', 'main change'))
+
+            $gPop = Invoke-TestGit @('-C', $repo, 'stash', 'pop')
+            Assert-True ($gPop.ExitCode -ne 0) 'Expected git stash pop to hit a merge conflict'
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $repo '.git\MERGE_HEAD'))) 'Expected no MERGE_HEAD after stash pop conflict'
+
+            $countBefore = (Invoke-TestGit @('-C', $repo, 'rev-list', '--count', 'HEAD')).Output.Trim()
+            $r = Invoke-PsScript -ScriptPath $syncScript -Arguments @('-VaultPath', $repo, '-LogPath', $logFile)
+            Assert-True ($r.ExitCode -eq 0) "Unmerged conflict guard failed: $($r.Output)"
+            Assert-Contains $r.Output 'SKIP: Unmerged Git conflict(s) detected (1 file(s)).'
+
+            $countAfter = (Invoke-TestGit @('-C', $repo, 'rev-list', '--count', 'HEAD')).Output.Trim()
+            Assert-True ($countBefore -eq $countAfter) "Sync committed despite unmerged conflict ($countBefore -> $countAfter)"
+            $unmerged = (Invoke-TestGit @('-C', $repo, 'ls-files', '-u')).Output.Trim()
+            Assert-True ($unmerged.Length -gt 0) 'Unmerged index entries were unexpectedly cleared/staged'
+        }
     } else {
         Write-Host '[SKIP] Git not available; skipping GitSync runtime tests.' -ForegroundColor Yellow
     }

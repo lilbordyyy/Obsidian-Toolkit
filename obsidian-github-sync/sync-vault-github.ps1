@@ -134,6 +134,7 @@ try {
     $aheadCount = 0
     $hasUpstreamAb = $false
     $dirtyCount = 0
+    $unmergedCount = 0
 
     foreach ($line in $statusRes.Output) {
         if ($null -eq $line) { continue }
@@ -152,8 +153,16 @@ try {
                 $hasUpstreamAb = $true
             }
         } elseif (-not $s.StartsWith('# ', [System.StringComparison]::Ordinal)) {
+            if ($s.StartsWith('u ', [System.StringComparison]::Ordinal)) {
+                $unmergedCount++
+            }
             if ($s.Trim().Length -gt 0) { $dirtyCount++ }
         }
+    }
+
+    if ($unmergedCount -gt 0) {
+        Write-SyncLog "SKIP: Unmerged Git conflict(s) detected ($unmergedCount file(s)). Resolve them manually before syncing."
+        return
     }
 
     if (-not $activeBranch -or $activeBranch -eq '(detached)') {
