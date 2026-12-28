@@ -246,6 +246,27 @@ Links: [[Sub/DeepNote]] [[DeepNote\|Alias]] [[image.png]] [[Note#Heading]] [[{{d
         Assert-Contains $res.Output '[WARN] Broken wikilinks: 1'
     }
 
+    Register-Test 'VaultHealth: accepts valid .obsidian JSON with case-differing keys' {
+        $vault = Join-Path $tempRoot 'vault-case-json'
+        Write-Utf8NoBom (Join-Path $vault '.obsidian\app.json') '{"strictLineBreaks":false}'
+        Write-Utf8NoBom (Join-Path $vault '.obsidian\plugins\hotkeys\data.json') '{"a": 1, "A": 2, "nested": {"key": true, "Key": false}}'
+        Write-Utf8NoBom (Join-Path $vault 'Home.md') 'ok'
+
+        $res = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $vault, '-SkipLinks', '-SkipOrphans')
+        Assert-True ($res.ExitCode -eq 0) "Expected exit 0, got $($res.ExitCode): $($res.Output)"
+        Assert-Contains $res.Output '[PASS] Obsidian JSONs valid: 2/2'
+
+        $vaultBad = Join-Path $tempRoot 'vault-case-json-bad'
+        Write-Utf8NoBom (Join-Path $vaultBad '.obsidian\bad.json') '{"a": 1, "A": }'
+        Write-Utf8NoBom (Join-Path $vaultBad '.obsidian\blank.json') "   `r`n"
+
+        $resBad = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $vaultBad, '-SkipLinks', '-SkipOrphans')
+        Assert-True ($resBad.ExitCode -eq 1) "Expected exit 1, got $($resBad.ExitCode): $($resBad.Output)"
+        Assert-Contains $resBad.Output '[FAIL] Invalid Obsidian JSONs:'
+        Assert-Contains $resBad.Output 'bad.json'
+        Assert-Contains $resBad.Output 'blank.json'
+    }
+
     Register-Test 'VaultHealth: handles bracket path [test] vault' {
         $vault = Join-Path $tempRoot 'vault [brackets]'
         Write-Utf8NoBom (Join-Path $vault '.obsidian\app.json') '{}'
