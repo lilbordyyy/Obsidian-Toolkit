@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Instructions for Google Jules and other automated coding agents working in this repo.
+Instructions for Google Antigravity, GitHub Copilot, and other automated coding agents working in this repo.
 
 ## Commands (run from repo root)
 - **Run tests (PowerShell 7):** `pwsh -File ./tests/Run-Tests.ps1`
