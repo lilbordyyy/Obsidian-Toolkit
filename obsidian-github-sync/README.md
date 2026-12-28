@@ -4,7 +4,7 @@ PowerShell script and Task Scheduler setup to back up a local Obsidian vault to 
 
 ## What It Does
 - Commits only when files change (no empty commits)
-- Tags commits with up to 4 changed filenames (or pass `-NoFilenames` to hide note titles)
+- `setup.ps1` defaults to hiding filenames (`-NoFilenames`), while direct `sync-vault-github.ps1` lists up to 4 changed filenames unless `-NoFilenames` is passed
 - Pulls cleanly (`--ff-only`) when local edits are clean
 - Skips syncing if a detached `HEAD`, merge, rebase, or `.git/index.lock` is active
 - Pushes queued offline commits on the next online run

@@ -23,10 +23,12 @@ function Write-SyncLog {
                 $info = Get-Item -LiteralPath $LogPath
                 if ($info.Length -gt 1MB) {
                     $tail = @(Get-Content -LiteralPath $LogPath -Tail 500 -Encoding UTF8)
-                    [System.IO.File]::WriteAllLines($LogPath, [string[]]$tail, (New-Object System.Text.UTF8Encoding($false)))
+                    $tmpLog = "$LogPath.tmp.$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+                    [System.IO.File]::WriteAllLines($tmpLog, [string[]]$tail, (New-Object System.Text.UTF8Encoding($false)))
+                    Move-Item -LiteralPath $tmpLog -Destination $LogPath -Force
                 }
             }
-            Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8
+            [System.IO.File]::AppendAllText($LogPath, ($line + [Environment]::NewLine), (New-Object System.Text.UTF8Encoding($false)))
         } catch {
             # Do not fail sync if logging cannot write
         }
@@ -62,10 +64,23 @@ function Invoke-GitCapture {
     }
 }
 
+if ($Branch -notmatch '^[A-Za-z0-9][A-Za-z0-9._/-]*$' -or $Branch -match '\.\.' -or $Branch.EndsWith('.') -or $Branch.EndsWith('/')) {
+    Write-SyncLog "ERROR: Invalid branch name '$Branch'."
+    throw "Invalid branch name '$Branch'. Allowed characters: letters, digits, ., _, /, - (must start with letter/digit, no '..', trailing '.' or '/')."
+}
+if ($Remote -notmatch '^[A-Za-z0-9][A-Za-z0-9._/-]*$' -or $Remote -match '\.\.' -or $Remote.EndsWith('.') -or $Remote.EndsWith('/')) {
+    Write-SyncLog "ERROR: Invalid remote name '$Remote'."
+    throw "Invalid remote name '$Remote'. Allowed characters: letters, digits, ., _, /, - (must start with letter/digit, no '..', trailing '.' or '/')."
+}
+
 $git = Find-Git
 
-$cleanVault = $VaultPath.Trim().Trim('"')
-if ($cleanVault -notmatch '^[A-Za-z]:\\$') { $cleanVault = $cleanVault.TrimEnd('\', '/') }
+$cleanVault = $VaultPath.Trim().Trim('"', "'")
+if ($cleanVault -match '^[A-Za-z]:[/\\]*$') {
+    $cleanVault = $cleanVault.Substring(0, 2) + '\'
+} else {
+    $cleanVault = $cleanVault.TrimEnd('\', '/')
+}
 if (-not (Test-Path -LiteralPath $cleanVault -PathType Container)) {
     Write-SyncLog "ERROR: Vault folder not found: $cleanVault"
     throw "Vault folder not found: $cleanVault"
@@ -73,20 +88,28 @@ if (-not (Test-Path -LiteralPath $cleanVault -PathType Container)) {
 
 $resolvedVault = (Resolve-Path -LiteralPath $cleanVault).ProviderPath
 if ($resolvedVault -notmatch '^[A-Za-z]:\\$') { $resolvedVault = $resolvedVault.TrimEnd('\', '/') }
-$gitDir = Join-Path $resolvedVault '.git'
-if (-not (Test-Path -LiteralPath $gitDir)) {
+$gitDirRes = Invoke-GitCapture -GitExe $git -GitArgs @('-C', $resolvedVault, 'rev-parse', '--git-dir')
+if ($gitDirRes.ExitCode -ne 0) {
     Write-SyncLog "ERROR: Git repository not found at: $resolvedVault"
     throw "Git repository not found at: $resolvedVault"
 }
+$rawGitDir = ($gitDirRes.Output | Out-String).Trim()
+$gitDir = if ([System.IO.Path]::IsPathRooted($rawGitDir)) {
+    $rawGitDir
+} else {
+    [System.IO.Path]::GetFullPath((Join-Path $resolvedVault $rawGitDir))
+}
 
-# Abort safely if a merge, rebase, or lock file is active
-foreach ($stateFile in @('MERGE_HEAD', 'REBASE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD', 'index.lock')) {
+# Abort safely if a merge, rebase, revert, bisect, or lock file is active
+foreach ($stateFile in @('MERGE_HEAD', 'REBASE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG', 'index.lock')) {
     if (Test-Path -LiteralPath (Join-Path $gitDir $stateFile)) {
         Write-SyncLog "SKIP: Active Git state ($stateFile) detected. Resolve it manually before syncing."
         return
     }
 }
 
+$prevGitPromptSet = Test-Path Env:GIT_TERMINAL_PROMPT
+$prevGitPromptVal = $env:GIT_TERMINAL_PROMPT
 $env:GIT_TERMINAL_PROMPT = '0'
 $prevEncoding = $null
 try {
@@ -147,7 +170,7 @@ try {
     $pulledUpdates = $false
     if ($dirtyCount -eq 0 -and $hasHead) {
         $beforeHead = $headOid
-        $pullRes = Invoke-GitCapture -GitExe $git -GitArgs @('pull', '--ff-only', $Remote, $Branch)
+        $pullRes = Invoke-GitCapture -GitExe $git -GitArgs @('pull', '--ff-only', '--', $Remote, $Branch)
         $pullDetail = ($pullRes.Output | ForEach-Object { $_.ToString() } | Out-String).Trim()
         if ($pullRes.ExitCode -eq 0) {
             if ($pullDetail.IndexOf('Already up to date.', [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
@@ -160,9 +183,11 @@ try {
             }
         } else {
             if ($pullDetail -match 'Not possible to fast-forward|divergent') {
-                Write-SyncLog "WARN: Fast-forward pull skipped (local and remote diverged). Resolve manually before pushing."
+                Write-SyncLog "WARN: Fast-forward pull failed (local and remote diverged). Resolve manually before pushing."
+                throw "Fast-forward pull failed: local and remote branches diverged."
             } elseif ($pullDetail -match 'Authentication failed|Permission denied|could not read Username') {
-                Write-SyncLog "WARN: Fast-forward pull skipped (authentication failed). Re-authenticate Git credentials."
+                Write-SyncLog "WARN: Fast-forward pull failed (authentication failed). Re-authenticate Git credentials."
+                throw "Fast-forward pull failed: authentication failed."
             } elseif ($pullDetail -match "couldn't find remote ref|does not appear to be a git repository") {
                 Write-SyncLog "WARN: Fast-forward pull skipped (remote branch '$Remote/$Branch' not found yet)."
             } else {
@@ -222,28 +247,25 @@ try {
         }
     }
 
-    if ($changed.Count -eq 0) {
-        if ($hasUpstreamAb -and -not $pulledUpdates) {
+    $targetRef = "$Remote/$Branch"
+    $remoteTrackingRef = "refs/remotes/$targetRef"
+    if ($hasHead -or $changed.Count -gt 0) {
+        if ($changed.Count -eq 0 -and $hasUpstreamAb -and ($upstream -eq $targetRef) -and -not $pulledUpdates) {
             $ahead = $aheadCount
-        } elseif ($hasHead -and -not $upstream) {
-            $ahead = 1
-        } elseif (-not $hasHead) {
-            $ahead = 0
+        } elseif ($changed.Count -gt 0 -and $hasUpstreamAb -and ($upstream -eq $targetRef)) {
+            $ahead = $aheadCount + 1
         } else {
-            $aheadRes = Invoke-GitCapture -GitExe $git -GitArgs @('rev-list', '--count', '@{u}..HEAD')
+            $verifyRef = Invoke-GitCapture -GitExe $git -GitArgs @('show-ref', '--verify', '--quiet', $remoteTrackingRef)
+            if ($verifyRef.ExitCode -eq 0) {
+                $aheadRes = Invoke-GitCapture -GitExe $git -GitArgs @('rev-list', '--count', "$remoteTrackingRef..HEAD")
+            } else {
+                $aheadRes = Invoke-GitCapture -GitExe $git -GitArgs @('rev-list', '--count', 'HEAD')
+            }
             $aheadText = ($aheadRes.Output | Out-String).Trim()
-            $ahead = if ($aheadRes.ExitCode -eq 0 -and $aheadText -match '^\d+$') { [int]$aheadText } else { 0 }
+            $ahead = if ($aheadRes.ExitCode -eq 0 -and $aheadText -match '^\d+$') { [int]$aheadText } else { if ($changed.Count -gt 0) { 1 } else { 0 } }
         }
     } else {
-        if ($hasUpstreamAb) {
-            $ahead = $aheadCount + 1
-        } elseif (-not $upstream) {
-            $ahead = 1
-        } else {
-            $aheadRes = Invoke-GitCapture -GitExe $git -GitArgs @('rev-list', '--count', '@{u}..HEAD')
-            $aheadText = ($aheadRes.Output | Out-String).Trim()
-            $ahead = if ($aheadRes.ExitCode -eq 0 -and $aheadText -match '^\d+$') { [int]$aheadText } else { 1 }
-        }
+        $ahead = 0
     }
 
     if ($ahead -eq 0) {
@@ -251,7 +273,7 @@ try {
         return
     }
 
-    $pushRes = Invoke-GitCapture -GitExe $git -GitArgs @('push', '-u', $Remote, $Branch)
+    $pushRes = Invoke-GitCapture -GitExe $git -GitArgs @('push', '-u', '--', $Remote, $Branch)
     if ($pushRes.ExitCode -ne 0) {
         $msg = ($pushRes.Output | Out-String).Trim()
         Write-SyncLog "ERROR: git push failed: $msg"
@@ -260,6 +282,11 @@ try {
     Write-SyncLog "Synced vault to GitHub ($stamp, $ahead commit(s) pushed)."
 } finally {
     Pop-Location
+    if ($prevGitPromptSet) {
+        $env:GIT_TERMINAL_PROMPT = $prevGitPromptVal
+    } else {
+        Remove-Item Env:GIT_TERMINAL_PROMPT -ErrorAction SilentlyContinue
+    }
     if ($null -ne $prevEncoding) {
         try { [Console]::OutputEncoding = $prevEncoding } catch {}
     }

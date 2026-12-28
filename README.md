@@ -37,7 +37,7 @@ Extract this folder into a **permanent location** (for example `C:\Tools\Obsidia
 | :--- | :--- |
 | [`Start-Setup.cmd`](Start-Setup.cmd) / [`setup.ps1`](setup.ps1) | Double-click launcher and simple menu to install, remove, or run any script below. |
 | [`markitdown-explorer/`](markitdown-explorer/) | Adds a right-click option in File Explorer to convert `.pdf`, `.docx`, `.pptx`, and `.xlsx` files to Markdown using [MarkItDown](https://github.com/microsoft/markitdown). |
-| [`obsidian-github-sync/`](obsidian-github-sync/) | Backs up your vault to GitHub every hour with Task Scheduler. Skips empty commits, pulls when clean, and lists changed filenames in the commit message. |
+| [`obsidian-github-sync/`](obsidian-github-sync/) | Backs up your vault to GitHub every hour with Task Scheduler. Skips empty commits and pulls when clean. `setup.ps1` hides filenames by default (`-NoFilenames`), while direct `sync-vault-github.ps1` lists up to 4 changed filenames unless `-NoFilenames` is passed. |
 | [`vault-health-check/`](vault-health-check/) | Checks `.obsidian` JSON files, broken `[[wikilinks]]`, orphan notes, large files, and Git status. |
 
 Each folder also has its own `README.md` if you want to run a script directly.

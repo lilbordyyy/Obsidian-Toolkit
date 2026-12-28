@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory = $true)]
     [string]$InputPath,
+    [ValidateRange(1, 3600)]
     [int]$TimeoutSeconds = 120,
     [switch]$NoPopup
 )
@@ -27,7 +28,7 @@ function Show-ErrorPopup {
 }
 
 try {
-    $cmd = Get-Command markitdown -ErrorAction SilentlyContinue
+    $cmd = Get-Command markitdown -CommandType Application -ErrorAction SilentlyContinue
     $localBin = Join-Path $env:USERPROFILE '.local\bin\markitdown.exe'
     $markitdown = if ($cmd) {
         $cmd.Source
@@ -50,20 +51,42 @@ try {
     $baseName = [System.IO.Path]::GetFileNameWithoutExtension($resolved)
     $outputPath = Join-Path $parentDir "$baseName.md"
 
-    # Never overwrite an existing Markdown note with the same name
-    $counter = 1
-    while (Test-Path -LiteralPath $outputPath) {
-        $outputPath = Join-Path $parentDir "$baseName-$counter.md"
-        $counter++
+    # Atomically reserve a unique output filename so concurrent runs never overwrite
+    $counter = 0
+    $reserved = $false
+    while (-not $reserved) {
+        $outputPath = if ($counter -eq 0) {
+            Join-Path $parentDir "$baseName.md"
+        } else {
+            Join-Path $parentDir "$baseName-$counter.md"
+        }
+        try {
+            $fs = [System.IO.File]::Open(
+                $outputPath,
+                [System.IO.FileMode]::CreateNew,
+                [System.IO.FileAccess]::Write,
+                [System.IO.FileShare]::None
+            )
+            $fs.Dispose()
+            $reserved = $true
+        } catch [System.IO.IOException] {
+            if (Test-Path -LiteralPath $outputPath -PathType Leaf) {
+                $counter++
+            } else {
+                throw
+            }
+        }
     }
 
-    $env:PYTHONUTF8 = '1'
     $proc = $null
     try {
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         if ($markitdown.EndsWith('.cmd', [System.StringComparison]::OrdinalIgnoreCase) -or $markitdown.EndsWith('.bat', [System.StringComparison]::OrdinalIgnoreCase)) {
             $psi.FileName = Join-Path $env:SystemRoot 'System32\cmd.exe'
-            $psi.Arguments = "/d /c `"`"$markitdown`" `"$resolved`" -o `"$outputPath`"`""
+            $psi.Arguments = '/d /c ""%MID_EXE%" "%MID_IN%" -o "%MID_OUT%""'
+            $psi.EnvironmentVariables['MID_EXE'] = $markitdown
+            $psi.EnvironmentVariables['MID_IN'] = $resolved
+            $psi.EnvironmentVariables['MID_OUT'] = $outputPath
         } else {
             $psi.FileName = $markitdown
             $psi.Arguments = "`"$resolved`" -o `"$outputPath`""
@@ -80,7 +103,15 @@ try {
 
         $finished = $proc.WaitForExit($TimeoutSeconds * 1000)
         if (-not $finished) {
-            try { $proc.Kill() } catch {}
+            try {
+                $taskkill = Join-Path $env:SystemRoot 'System32\taskkill.exe'
+                $killProc = Start-Process -FilePath $taskkill -ArgumentList @('/PID', $proc.Id, '/T', '/F') -NoNewWindow -Wait -PassThru -ErrorAction Stop
+                if ($killProc.ExitCode -ne 0) {
+                    $proc.Kill()
+                }
+            } catch {
+                try { $proc.Kill() } catch {}
+            }
             if (Test-Path -LiteralPath $outputPath -PathType Leaf) {
                 Remove-Item -LiteralPath $outputPath -Force -ErrorAction SilentlyContinue
             }

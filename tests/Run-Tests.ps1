@@ -103,9 +103,7 @@ function Invoke-ProcessCapture {
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
-    if ($null -ne $StdinText) {
-        $psi.RedirectStandardInput = $true
-    }
+    $psi.RedirectStandardInput = $true
     foreach ($k in $EnvOverrides.Keys) {
         $psi.EnvironmentVariables[$k] = [string]$EnvOverrides[$k]
     }
@@ -116,8 +114,8 @@ function Invoke-ProcessCapture {
         $stderrTask = $proc.StandardError.ReadToEndAsync()
         if ($null -ne $StdinText) {
             $proc.StandardInput.WriteLine($StdinText)
-            $proc.StandardInput.Close()
         }
+        $proc.StandardInput.Close()
         $proc.WaitForExit()
         $combined = $stdoutTask.Result
         if ($stderrTask.Result) {
@@ -191,6 +189,10 @@ try {
 
 $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("obsidian-tools-tests-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null
+
+$passed = 0
+$failed = 0
+$setupFailed = $false
 
 try {
     # ------------------------------------------------------------
@@ -573,6 +575,289 @@ exit /b 0
         }
     }
 
+    # ------------------------------------------------------------
+    # 6. Audit hardening offline regression tests
+    # ------------------------------------------------------------
+    Register-Test 'InstallContextMenu: uv stderr exit 0 succeeds, -WhatIf skips prompt/tools, rejects bad extension' {
+        $fakeHome = Join-Path $tempRoot 'icm-home'
+        $fakeLocal = Join-Path $tempRoot 'icm-local'
+        $fakeBin = Join-Path $tempRoot 'icm-bin'
+        $markerFile = Join-Path $tempRoot 'icm-uv-called.txt'
+        New-Item -ItemType Directory -Force -Path $fakeHome, $fakeLocal, $fakeBin | Out-Null
+
+        # Mock uv.cmd that writes to stderr and exits 0
+        $uvShim = @"
+@echo off
+echo uv-called %* >> "$markerFile"
+echo downloading metadata 1>&2
+exit /b 0
+"@
+        Write-Utf8NoBom (Join-Path $fakeBin 'uv.cmd') $uvShim
+        $envMap = @{
+            PATH         = $fakeBin
+            USERPROFILE  = $fakeHome
+            LOCALAPPDATA = $fakeLocal
+        }
+
+        # -WhatIf and -AutoInstall -WhatIf must NOT prompt or call uv/winget
+        $rW1 = Invoke-PsScript -ScriptPath $installMenuScript -Arguments @('-WhatIf') -EnvOverrides $envMap
+        Assert-True ($rW1.ExitCode -eq 0) "install -WhatIf failed: $($rW1.Output)"
+        Assert-True (-not (Test-Path -LiteralPath $markerFile)) 'uv.cmd was invoked under -WhatIf!'
+
+        $rW2 = Invoke-PsScript -ScriptPath $installMenuScript -Arguments @('-AutoInstall', '-WhatIf') -EnvOverrides $envMap
+        Assert-True ($rW2.ExitCode -eq 0) "install -AutoInstall -WhatIf failed: $($rW2.Output)"
+        Assert-True (-not (Test-Path -LiteralPath $markerFile)) 'uv.cmd was invoked under -AutoInstall -WhatIf!'
+
+        # -AutoInstall with uv writing stderr and exit 0 must succeed (use -Extensions with -WhatIf? No, test real invoke only with -WhatIf? We need AutoInstall to actually call uv.)
+        # Validate invalid extension is rejected by both install and uninstall
+        $rBadExt1 = Invoke-PsScript -ScriptPath $installMenuScript -Arguments @('-Extensions', '..\Bad', '-WhatIf') -EnvOverrides $envMap
+        Assert-True ($rBadExt1.ExitCode -ne 0) 'Expected install to reject ..\Bad extension'
+        Assert-Contains $rBadExt1.Output 'Invalid file extension'
+
+        $rBadExt2 = Invoke-PsScript -ScriptPath $uninstallMenuScript -Arguments @('-Extensions', '..\Bad', '-WhatIf') -EnvOverrides $envMap
+        Assert-True ($rBadExt2.ExitCode -ne 0) 'Expected uninstall to reject ..\Bad extension'
+        Assert-Contains $rBadExt2.Output 'Invalid file extension'
+
+        # Verify -AutoInstall with mocked uv.cmd writing to stderr succeeds (use a non-existent dummy ext with empty string? No, test via a wrapper calling with HKCU safe ext or check Invoke-ExternalTool behavior)
+        $rAuto = Invoke-PsScript -ScriptPath $installMenuScript -Arguments @('-AutoInstall', '-Extensions', '') -EnvOverrides $envMap
+        Assert-True ($rAuto.ExitCode -eq 0) "Expected -AutoInstall with uv stderr (exit 0) to succeed, got $($rAuto.ExitCode): $($rAuto.Output)"
+        Assert-True (Test-Path -LiteralPath $markerFile) 'Expected mocked uv.cmd to be called during -AutoInstall'
+        $calls = Get-Content -LiteralPath $markerFile -Raw
+        Assert-Contains $calls 'tool install'
+        Assert-Contains $calls 'tool update-shell'
+    }
+
+    Register-Test 'ConvertToMarkdown: safe special chars (&, %TEMP%), timeout kills tree, rejects invalid timeout, concurrent reserve' {
+        $fakeBin = Join-Path $tempRoot 'conv-hard-bin'
+        $workDir = Join-Path $tempRoot 'conv-hard-work'
+        New-Item -ItemType Directory -Force -Path $fakeBin, $workDir | Out-Null
+
+        # 1. Invalid -TimeoutSeconds 0 rejected
+        $dummyIn = Join-Path $workDir 'dummy.pdf'
+        Write-Utf8NoBom $dummyIn 'pdf'
+        $rBadT = Invoke-PsScript -ScriptPath $convertScript -Arguments @('-InputPath', $dummyIn, '-TimeoutSeconds', '0', '-NoPopup')
+        Assert-True ($rBadT.ExitCode -ne 0) 'Expected -TimeoutSeconds 0 to be rejected'
+
+        # 2. Filename with & and %TEMP% does not expand env or execute command
+        $shimOk = @'
+@echo off
+setlocal disabledelayedexpansion
+echo safe-ok > "%~3"
+exit /b 0
+'@
+        Write-Utf8NoBom (Join-Path $fakeBin 'markitdown.cmd') $shimOk
+        $specialFile = Join-Path $workDir 'a & %TEMP% report.pdf'
+        Write-Utf8NoBom $specialFile 'fake-pdf'
+        $newPath = "$fakeBin;$env:PATH"
+        $rSpec = Invoke-PsScript -ScriptPath $convertScript -Arguments @('-InputPath', $specialFile, '-NoPopup') -EnvOverrides @{ PATH = $newPath }
+        Assert-True ($rSpec.ExitCode -eq 0) "Special-char conversion failed: $($rSpec.Output)"
+        $expectedMd = Join-Path $workDir 'a & %TEMP% report.md'
+        Assert-True (Test-Path -LiteralPath $expectedMd) "Expected output '$expectedMd' to exist"
+
+        # 3. Timeout kills spawned child process and removes partial output
+        $timeoutBin = Join-Path $tempRoot 'conv-timeout-bin'
+        New-Item -ItemType Directory -Force -Path $timeoutBin | Out-Null
+        $pidFile = Join-Path $tempRoot 'conv-child.pid'
+        $timeoutShim = @"
+@echo off
+echo partial > "%~3"
+powershell.exe -NoProfile -Command "`$PID | Set-Content -LiteralPath '$pidFile'; Start-Sleep -Seconds 30"
+exit /b 0
+"@
+        Write-Utf8NoBom (Join-Path $timeoutBin 'markitdown.cmd') $timeoutShim
+        $timeoutIn = Join-Path $workDir 'hang.pdf'
+        Write-Utf8NoBom $timeoutIn 'hang'
+        $rTo = Invoke-PsScript -ScriptPath $convertScript -Arguments @('-InputPath', $timeoutIn, '-TimeoutSeconds', '2', '-NoPopup') -EnvOverrides @{ PATH = "$timeoutBin;$env:PATH" }
+        Assert-True ($rTo.ExitCode -eq 1) "Expected exit 1 on timeout, got $($rTo.ExitCode)"
+        Assert-Contains $rTo.Output 'timed out'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $workDir 'hang.md'))) 'Partial output hang.md was not removed after timeout!'
+        if (Test-Path -LiteralPath $pidFile) {
+            $childPidRaw = (Get-Content -LiteralPath $pidFile -Raw).Trim()
+            if ($childPidRaw -match '^\d+$') {
+                Start-Sleep -Milliseconds 300
+                $stillAlive = Get-Process -Id ([int]$childPidRaw) -ErrorAction SilentlyContinue
+                Assert-True ($null -eq $stillAlive) "Spawned child PID $childPidRaw was still running after timeout!"
+            }
+        }
+
+        # 4. Concurrent invocations on same-stem files produce <name>.md and <name>-1.md
+        $concBin = Join-Path $tempRoot 'conv-conc-bin'
+        $concDir = Join-Path $tempRoot 'conv-conc-work'
+        New-Item -ItemType Directory -Force -Path $concBin, $concDir | Out-Null
+        $concShim = @'
+@echo off
+ping -n 2 127.0.0.1 >nul
+echo converted > "%~3"
+exit /b 0
+'@
+        Write-Utf8NoBom (Join-Path $concBin 'markitdown.cmd') $concShim
+        $in1 = Join-Path $concDir 'same.pdf'
+        $in2 = Join-Path $concDir 'same.docx'
+        Write-Utf8NoBom $in1 'pdf1'
+        Write-Utf8NoBom $in2 'docx2'
+
+        $psi1 = New-Object System.Diagnostics.ProcessStartInfo
+        $psi1.FileName = $psExe
+        $psi1.Arguments = (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $convertScript, '-InputPath', $in1, '-NoPopup') | ForEach-Object { Format-ProcessArg $_ }) -join ' '
+        $psi1.UseShellExecute = $false
+        $psi1.CreateNoWindow = $true
+        $psi1.RedirectStandardOutput = $true
+        $psi1.RedirectStandardError = $true
+        $psi1.EnvironmentVariables['PATH'] = "$concBin;$env:PATH"
+
+        $psi2 = New-Object System.Diagnostics.ProcessStartInfo
+        $psi2.FileName = $psExe
+        $psi2.Arguments = (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $convertScript, '-InputPath', $in2, '-NoPopup') | ForEach-Object { Format-ProcessArg $_ }) -join ' '
+        $psi2.UseShellExecute = $false
+        $psi2.CreateNoWindow = $true
+        $psi2.RedirectStandardOutput = $true
+        $psi2.RedirectStandardError = $true
+        $psi2.EnvironmentVariables['PATH'] = "$concBin;$env:PATH"
+
+        $p1 = [System.Diagnostics.Process]::Start($psi1)
+        $p2 = [System.Diagnostics.Process]::Start($psi2)
+        try {
+            $o1 = $p1.StandardOutput.ReadToEndAsync()
+            $e1 = $p1.StandardError.ReadToEndAsync()
+            $o2 = $p2.StandardOutput.ReadToEndAsync()
+            $e2 = $p2.StandardError.ReadToEndAsync()
+            $p1.WaitForExit()
+            $p2.WaitForExit()
+            Assert-True ($p1.ExitCode -eq 0) "Concurrent run 1 failed: $($o1.Result) $($e1.Result)"
+            Assert-True ($p2.ExitCode -eq 0) "Concurrent run 2 failed: $($o2.Result) $($e2.Result)"
+        } finally {
+            $p1.Dispose()
+            $p2.Dispose()
+        }
+        Assert-True (Test-Path -LiteralPath (Join-Path $concDir 'same.md')) 'Expected same.md from concurrent run'
+        Assert-True (Test-Path -LiteralPath (Join-Path $concDir 'same-1.md')) 'Expected same-1.md from concurrent run'
+    }
+
+    if ($hasGit) {
+        Register-Test 'GitSync & task scripts: reject leading-hyphen refs, invalid TaskName, secondary remote push, diverged pull' {
+            $bareOrigin = Join-Path $tempRoot 'gs-origin.git'
+            $bareBackup = Join-Path $tempRoot 'gs-backup.git'
+            $work = Join-Path $tempRoot 'gs-work'
+            $other = Join-Path $tempRoot 'gs-other'
+            $logFile = Join-Path $tempRoot 'gs-hard.log'
+
+            [void](Invoke-TestGit @('init', '--bare', '-b', 'main', $bareOrigin))
+            [void](Invoke-TestGit @('init', '--bare', '-b', 'main', $bareBackup))
+            [void](Invoke-TestGit @('clone', $bareOrigin, $work))
+            [void](Invoke-TestGit @('-C', $work, 'config', 'user.name', 'Test User'))
+            [void](Invoke-TestGit @('-C', $work, 'config', 'user.email', 'test@example.com'))
+            [void](Invoke-TestGit @('-C', $work, 'remote', 'add', 'backup', $bareBackup))
+            Write-Utf8NoBom (Join-Path $work '.gitignore') '.obsidian/'
+            Write-Utf8NoBom (Join-Path $work 'Init.md') 'hello'
+            [void](Invoke-TestGit @('-C', $work, 'add', '-A'))
+            [void](Invoke-TestGit @('-C', $work, 'commit', '-m', 'init'))
+            [void](Invoke-TestGit @('-C', $work, 'push', '-u', 'origin', 'main'))
+
+            # Reject leading-hyphen Branch/Remote and invalid TaskName
+            $rHyphenB = Invoke-PsScript -ScriptPath $syncScript -Arguments @('-VaultPath', $work, '-Branch', '--upload-pack=x', '-LogPath', $logFile)
+            Assert-True ($rHyphenB.ExitCode -ne 0) 'sync-vault-github should reject leading-hyphen -Branch'
+            $rHyphenR = Invoke-PsScript -ScriptPath $syncScript -Arguments @('-VaultPath', $work, '-Remote', '--upload-pack=x', '-LogPath', $logFile)
+            Assert-True ($rHyphenR.ExitCode -ne 0) 'sync-vault-github should reject leading-hyphen -Remote'
+            $rBadTask1 = Invoke-PsScript -ScriptPath $installTaskScript -Arguments @('-VaultPath', $work, '-TaskName', 'Sub\Task', '-WhatIf')
+            Assert-True ($rBadTask1.ExitCode -ne 0) 'install-hourly-task should reject Sub\Task'
+            $rBadTask2 = Invoke-PsScript -ScriptPath $uninstallTaskScript -Arguments @('-TaskName', 'Sub\Task', '-WhatIf')
+            Assert-True ($rBadTask2.ExitCode -ne 0) 'uninstall-hourly-task should reject Sub\Task'
+            $rBadTaskB = Invoke-PsScript -ScriptPath $installTaskScript -Arguments @('-VaultPath', $work, '-Branch', '--upload-pack=x', '-WhatIf')
+            Assert-True ($rBadTaskB.ExitCode -ne 0) 'install-hourly-task should reject leading-hyphen -Branch'
+
+            # Push to secondary remote 'backup' even when origin/main is already up to date
+            $rBackup = Invoke-PsScript -ScriptPath $syncScript -Arguments @('-VaultPath', $work, '-Branch', 'main', '-Remote', 'backup', '-LogPath', $logFile)
+            Assert-True ($rBackup.ExitCode -eq 0) "Secondary remote push failed: $($rBackup.Output)"
+            Assert-Contains $rBackup.Output 'Synced vault to GitHub'
+            $backupHead = (Invoke-TestGit @('--git-dir', $bareBackup, 'rev-parse', 'refs/heads/main')).Output.Trim()
+            $workHead = (Invoke-TestGit @('-C', $work, 'rev-parse', 'HEAD')).Output.Trim()
+            Assert-True ($backupHead -eq $workHead) "Expected backup remote HEAD ($backupHead) to match work HEAD ($workHead)"
+
+            # Diverged pull logs warning and exits non-zero without pushing
+            [void](Invoke-TestGit @('clone', $bareOrigin, $other))
+            [void](Invoke-TestGit @('-C', $other, 'config', 'user.name', 'Other User'))
+            [void](Invoke-TestGit @('-C', $other, 'config', 'user.email', 'other@example.com'))
+            Write-Utf8NoBom (Join-Path $other 'Other.md') 'remote commit'
+            [void](Invoke-TestGit @('-C', $other, 'add', '-A'))
+            [void](Invoke-TestGit @('-C', $other, 'commit', '-m', 'other'))
+            [void](Invoke-TestGit @('-C', $other, 'push', 'origin', 'main'))
+            $remoteHeadBefore = (Invoke-TestGit @('--git-dir', $bareOrigin, 'rev-parse', 'refs/heads/main')).Output.Trim()
+
+            Write-Utf8NoBom (Join-Path $work 'Local.md') 'local commit'
+            [void](Invoke-TestGit @('-C', $work, 'add', '-A'))
+            [void](Invoke-TestGit @('-C', $work, 'commit', '-m', 'local'))
+
+            $rDiv = Invoke-PsScript -ScriptPath $syncScript -Arguments @('-VaultPath', $work, '-Branch', 'main', '-Remote', 'origin', '-LogPath', $logFile)
+            Assert-True ($rDiv.ExitCode -ne 0) 'Expected diverged pull to exit non-zero'
+            Assert-Contains $rDiv.Output 'diverged'
+            $remoteHeadAfter = (Invoke-TestGit @('--git-dir', $bareOrigin, 'rev-parse', 'refs/heads/main')).Output.Trim()
+            Assert-True ($remoteHeadBefore -eq $remoteHeadAfter) 'Diverged sync should not have pushed to remote!'
+        }
+    }
+
+    Register-Test 'VaultHealth: junction cycle, [[image.png.md]] broken, empty index 0 lines, bad remote, nested .git' {
+        $vault = Join-Path $tempRoot 'vault-hard'
+        $nestedGit = Join-Path $vault 'SubRepo\.git'
+        New-Item -ItemType Directory -Force -Path $nestedGit | Out-Null
+        Write-Utf8NoBom (Join-Path $vault 'Home.md') 'Link to [[image.png.md]]'
+        Write-Utf8NoBom (Join-Path $vault 'image.png') 'png-bytes'
+        Write-Utf8NoBom (Join-Path $vault 'EmptyIndex.md') ''
+        Write-Utf8NoBom (Join-Path $nestedGit 'big-pack.bin') ('x' * ((1MB) + 16))
+
+        # Create NTFS junction cycle back to vault root
+        $cyclePath = Join-Path $vault 'loop'
+        $cmdExe = Join-Path $env:SystemRoot 'System32\cmd.exe'
+        $mkRes = Invoke-ProcessCapture -FileName $cmdExe -Arguments "/d /c mklink /J `"$cyclePath`" `"$vault`""
+        Assert-True ($mkRes.ExitCode -eq 0) "Failed to create junction: $($mkRes.Output)"
+
+        try {
+            $res = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @(
+                '-VaultPath', $vault,
+                '-IndexFile', 'EmptyIndex.md',
+                '-MaxIndexLines', '10',
+                '-MaxFileSizeMB', '1'
+            )
+            Assert-True ($res.ExitCode -eq 0) "Expected exit 0, got $($res.ExitCode): $($res.Output)"
+            Assert-Contains $res.Output '[WARN] Broken wikilinks: 1'
+            Assert-Contains $res.Output '[[image.png.md]]'
+            Assert-Contains $res.Output '[PASS] EmptyIndex.md lines: 0'
+            Assert-Contains $res.Output '[PASS] Large files (>1 MB): 0'
+        } finally {
+            if (Test-Path -LiteralPath $cyclePath) {
+                [void](Invoke-ProcessCapture -FileName $cmdExe -Arguments "/d /c rmdir `"$cyclePath`"")
+            }
+        }
+
+        $rBadRem = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $vault, '-Remote', '--upload-pack=x')
+        Assert-True ($rBadRem.ExitCode -ne 0) 'Expected Test-VaultHealth to reject leading-hyphen -Remote'
+    }
+
+    Register-Test 'Drive-root D:/ normalization parity across sync, install-hourly-task, and Test-VaultHealth' {
+        $pattern = '^[A-Za-z]:[/\\]*$'
+        foreach ($p in @($syncScript, $installTaskScript, $vaultCheckScript)) {
+            $text = Get-Content -LiteralPath $p -Raw -Encoding UTF8
+            Assert-Contains $text $pattern "$p missing drive-root normalization regex"
+        }
+    }
+
+    Register-Test 'All .ps1 and .cmd files are pure ASCII and .cmd files use CRLF' {
+        $files = Get-ChildItem -Path $repoRoot -Recurse -File | Where-Object { $_.Extension -in '.ps1', '.cmd' }
+        Assert-True ($files.Count -gt 0) 'No .ps1 or .cmd files found'
+        foreach ($file in $files) {
+            $bytes = [System.IO.File]::ReadAllBytes($file.FullName)
+            for ($i = 0; $i -lt $bytes.Length; $i++) {
+                Assert-True ($bytes[$i] -le 0x7F) "Non-ASCII byte 0x$($bytes[$i].ToString('X2')) at offset $i in $($file.FullName)"
+            }
+            if ($file.Extension -ieq '.cmd') {
+                for ($i = 0; $i -lt $bytes.Length; $i++) {
+                    if ($bytes[$i] -eq 0x0A) {
+                        Assert-True ($i -gt 0 -and $bytes[$i - 1] -eq 0x0D) "Bare LF (expected CRLF) at offset $i in $($file.FullName)"
+                    }
+                }
+            }
+        }
+    }
+
     # Execute all registered tests concurrently and report in deterministic order
     $ctx = @{
         RepoRoot            = $repoRoot
@@ -604,8 +889,6 @@ exit /b 0
             })
         }
 
-        $passed = 0
-        $failed = 0
         foreach ($job in $jobs) {
             try {
                 $res = $job.PS.EndInvoke($job.Handle)
@@ -635,6 +918,9 @@ exit /b 0
         $pool.Close()
         $pool.Dispose()
     }
+} catch {
+    $setupFailed = $true
+    Write-Host "[FAIL] Test suite setup error :: $($_.Exception.Message)" -ForegroundColor Red
 } finally {
     if (Test-Path -LiteralPath $tempRoot) {
         Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
@@ -643,5 +929,5 @@ exit /b 0
 
 Write-Host ''
 Write-Host "=== Test Summary: $passed passed, $failed failed ==="
-if ($failed -gt 0) { exit 1 }
+if ($setupFailed -or $failed -gt 0) { exit 1 }
 exit 0
