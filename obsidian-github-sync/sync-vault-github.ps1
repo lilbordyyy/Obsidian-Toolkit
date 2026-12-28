@@ -64,6 +64,48 @@ function Invoke-GitCapture {
     }
 }
 
+function Get-NormalizedLocalPath {
+    param([string]$Path)
+    $cleaned = $Path.Trim().Replace('/', '\')
+    if ($cleaned -match '^[A-Za-z]:\\*$') {
+        return ($cleaned.Substring(0, 2) + '\')
+    }
+    $norm = [System.IO.Path]::GetFullPath($cleaned)
+    if ($norm -notmatch '^[A-Za-z]:\\$') {
+        $norm = $norm.TrimEnd('\', '/')
+    }
+    return $norm
+}
+
+function Expand-ShortPathSegments {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path) -or $Path.IndexOf('~') -lt 0) { return $Path }
+    try {
+        $di = New-Object System.IO.DirectoryInfo $Path
+        $parts = New-Object 'System.Collections.Generic.Stack[string]'
+        $cur = $di
+        while ($null -ne $cur.Parent) {
+            $parts.Push($cur.Name)
+            $cur = $cur.Parent
+        }
+        $built = $cur.FullName
+        while ($parts.Count -gt 0) {
+            $seg = $parts.Pop()
+            if ($seg.IndexOf('~') -ge 0 -and $seg.IndexOfAny([char[]]@('*', '?')) -lt 0) {
+                $found = [System.IO.Directory]::GetDirectories($built, $seg)
+                if ($found.Length -eq 1) {
+                    $built = $found[0]
+                    continue
+                }
+            }
+            $built = Join-Path $built $seg
+        }
+        return (Get-NormalizedLocalPath -Path $built)
+    } catch {
+        return $Path
+    }
+}
+
 if ($Branch -notmatch '^[A-Za-z0-9][A-Za-z0-9._/-]*$' -or $Branch -match '\.\.' -or $Branch.EndsWith('.') -or $Branch.EndsWith('/')) {
     Write-SyncLog "ERROR: Invalid branch name '$Branch'."
     throw "Invalid branch name '$Branch'. Allowed characters: letters, digits, ., _, /, - (must start with letter/digit, no '..', trailing '.' or '/')."
@@ -88,12 +130,48 @@ if (-not (Test-Path -LiteralPath $cleanVault -PathType Container)) {
 
 $resolvedVault = (Resolve-Path -LiteralPath $cleanVault).ProviderPath
 if ($resolvedVault -notmatch '^[A-Za-z]:\\$') { $resolvedVault = $resolvedVault.TrimEnd('\', '/') }
-$gitDirRes = Invoke-GitCapture -GitExe $git -GitArgs @('-C', $resolvedVault, 'rev-parse', '--git-dir')
-if ($gitDirRes.ExitCode -ne 0) {
-    Write-SyncLog "ERROR: Git repository not found at: $resolvedVault"
-    throw "Git repository not found at: $resolvedVault"
+
+$prevRevParseEnc = $null
+try {
+    try {
+        $prevRevParseEnc = [Console]::OutputEncoding
+        [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+    } catch {
+        # Headless/redirected hosts may not expose a console handle
+    }
+
+    $topLevelRes = Invoke-GitCapture -GitExe $git -GitArgs @('-C', $resolvedVault, 'rev-parse', '--show-toplevel')
+    if ($topLevelRes.ExitCode -ne 0) {
+        Write-SyncLog "ERROR: Git repository not found at: $resolvedVault"
+        throw "Git repository not found at: $resolvedVault"
+    }
+    $rawTopLevel = ($topLevelRes.Output | Out-String).Trim()
+    if (-not $rawTopLevel) {
+        Write-SyncLog "ERROR: Git repository not found at: $resolvedVault"
+        throw "Git repository not found at: $resolvedVault"
+    }
+    $normVault = Get-NormalizedLocalPath -Path $resolvedVault
+    $normTopLevel = Get-NormalizedLocalPath -Path $rawTopLevel
+    if (-not [string]::Equals($normTopLevel, $normVault, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $expandedVault = Expand-ShortPathSegments -Path $normVault
+        $expandedTop = Expand-ShortPathSegments -Path $normTopLevel
+        if (-not [string]::Equals($expandedTop, $expandedVault, [System.StringComparison]::OrdinalIgnoreCase)) {
+            Write-SyncLog "ERROR: Vault path is not a Git repository root: $resolvedVault (enclosing root: $normTopLevel)"
+            throw "Vault path is not a Git repository root: $resolvedVault (enclosing root: $normTopLevel)"
+        }
+    }
+
+    $gitDirRes = Invoke-GitCapture -GitExe $git -GitArgs @('-C', $resolvedVault, 'rev-parse', '--git-dir')
+    if ($gitDirRes.ExitCode -ne 0) {
+        Write-SyncLog "ERROR: Git repository not found at: $resolvedVault"
+        throw "Git repository not found at: $resolvedVault"
+    }
+    $rawGitDir = ($gitDirRes.Output | Out-String).Trim()
+} finally {
+    if ($null -ne $prevRevParseEnc) {
+        try { [Console]::OutputEncoding = $prevRevParseEnc } catch {}
+    }
 }
-$rawGitDir = ($gitDirRes.Output | Out-String).Trim()
 $gitDir = if ([System.IO.Path]::IsPathRooted($rawGitDir)) {
     $rawGitDir
 } else {

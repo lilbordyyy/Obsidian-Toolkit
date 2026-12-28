@@ -416,6 +416,62 @@ Write-Output ("AFTER_UNSET_EXISTS=" + (Test-Path Env:GCM_INTERACTIVE))
             $unmerged = (Invoke-TestGit @('-C', $repo, 'ls-files', '-u')).Output.Trim()
             Assert-True ($unmerged.Length -gt 0) 'Unmerged index entries were unexpectedly cleared/staged'
         }
+
+        Register-Test 'GitSync: rejects subfolder of enclosing parent repo and supports Git worktree roots' {
+            $bare = Join-Path $tempRoot 'sync-parent-guard.git'
+            $parentRepo = Join-Path $tempRoot 'sync-parent-repo'
+            $subVault = Join-Path $parentRepo 'SubVault'
+            $worktreeRoot = Join-Path $tempRoot 'sync-worktree-vault'
+            $worktreeSub = Join-Path $worktreeRoot 'Nested'
+            $logFile = Join-Path $tempRoot 'sync-parent-guard.log'
+
+            $g = Invoke-TestGit @('init', '--bare', '-b', 'main', $bare)
+            Assert-True ($g.ExitCode -eq 0) "git init --bare failed: $($g.Output)"
+            $g = Invoke-TestGit @('clone', $bare, $parentRepo)
+            Assert-True ($g.ExitCode -eq 0) "git clone failed: $($g.Output)"
+            [void](Invoke-TestGit @('-C', $parentRepo, 'config', 'user.name', 'Test User'))
+            [void](Invoke-TestGit @('-C', $parentRepo, 'config', 'user.email', 'test@example.com'))
+            [void](Invoke-TestGit @('-C', $parentRepo, 'checkout', '-B', 'main'))
+            Write-Utf8NoBom (Join-Path $parentRepo 'ParentInit.md') 'seed'
+            [void](Invoke-TestGit @('-C', $parentRepo, 'add', '-A'))
+            [void](Invoke-TestGit @('-C', $parentRepo, 'commit', '-m', 'init parent'))
+            $gPush = Invoke-TestGit @('-C', $parentRepo, 'push', '-u', 'origin', 'main')
+            Assert-True ($gPush.ExitCode -eq 0) "initial push failed: $($gPush.Output)"
+
+            # Uncommitted files in parent repo and non-repo subfolder must stay untouched
+            Write-Utf8NoBom (Join-Path $parentRepo 'ParentDirty.md') 'do not stage'
+            Write-Utf8NoBom (Join-Path $subVault 'SubNote.md') 'subfolder note'
+            $parentCountBefore = (Invoke-TestGit @('-C', $parentRepo, 'rev-list', '--count', 'HEAD')).Output.Trim()
+            $remoteHeadBefore = (Invoke-TestGit @('--git-dir', $bare, 'rev-parse', 'refs/heads/main')).Output.Trim()
+
+            $rSub = Invoke-PsScript -ScriptPath $syncScript -Arguments @('-VaultPath', $subVault, '-Branch', 'main', '-Remote', 'origin', '-LogPath', $logFile)
+            Assert-True ($rSub.ExitCode -ne 0) "Expected subfolder sync to fail, got exit 0: $($rSub.Output)"
+            Assert-Contains $rSub.Output 'ERROR:'
+            Assert-Contains $rSub.Output 'not a Git repository root'
+
+            $parentCountAfter = (Invoke-TestGit @('-C', $parentRepo, 'rev-list', '--count', 'HEAD')).Output.Trim()
+            $remoteHeadAfter = (Invoke-TestGit @('--git-dir', $bare, 'rev-parse', 'refs/heads/main')).Output.Trim()
+            $stagedAfter = (Invoke-TestGit @('-C', $parentRepo, 'diff', '--cached', '--name-only')).Output.Trim()
+            Assert-True ($parentCountBefore -eq $parentCountAfter) "Parent repo commit count changed ($parentCountBefore -> $parentCountAfter)"
+            Assert-True ($remoteHeadBefore -eq $remoteHeadAfter) 'Parent repo remote HEAD changed'
+            Assert-True ($stagedAfter.Length -eq 0) "Parent repo unexpectedly staged files: $stagedAfter"
+
+            # Git worktree root (.git pointer file) is accepted, while worktree subfolder is rejected
+            $gWt = Invoke-TestGit @('-C', $parentRepo, 'worktree', 'add', '-b', 'wt-branch', $worktreeRoot, 'main')
+            Assert-True ($gWt.ExitCode -eq 0) "git worktree add failed: $($gWt.Output)"
+            Assert-True (Test-Path -LiteralPath (Join-Path $worktreeRoot '.git') -PathType Leaf) 'Expected worktree .git pointer file'
+            Write-Utf8NoBom (Join-Path $worktreeRoot 'WorktreeNote.md') 'synced from worktree'
+
+            $rWt = Invoke-PsScript -ScriptPath $syncScript -Arguments @('-VaultPath', $worktreeRoot, '-Branch', 'wt-branch', '-Remote', 'origin', '-LogPath', $logFile)
+            Assert-True ($rWt.ExitCode -eq 0) "Worktree root sync failed: $($rWt.Output)"
+            Assert-Contains $rWt.Output 'Synced vault to GitHub'
+
+            New-Item -ItemType Directory -Force -Path $worktreeSub | Out-Null
+            $rWtSub = Invoke-PsScript -ScriptPath $syncScript -Arguments @('-VaultPath', $worktreeSub, '-Branch', 'wt-branch', '-Remote', 'origin', '-LogPath', $logFile)
+            Assert-True ($rWtSub.ExitCode -ne 0) "Expected worktree subfolder sync to fail, got exit 0: $($rWtSub.Output)"
+            Assert-Contains $rWtSub.Output 'ERROR:'
+            Assert-Contains $rWtSub.Output 'not a Git repository root'
+        }
     } else {
         Write-Host '[SKIP] Git not available; skipping GitSync runtime tests.' -ForegroundColor Yellow
     }
