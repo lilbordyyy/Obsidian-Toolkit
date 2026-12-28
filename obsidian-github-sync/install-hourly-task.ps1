@@ -30,15 +30,22 @@ $syncScript = Join-Path $PSScriptRoot 'sync-vault-github.ps1'
 if (-not (Test-Path -LiteralPath $syncScript)) {
     throw "sync-vault-github.ps1 not found at $syncScript"
 }
-if ($Branch -notmatch '^[A-Za-z0-9._/-]+$') {
-    throw "Invalid branch name '$Branch'. Allowed characters: letters, digits, ., _, /, -."
+if ([string]::IsNullOrWhiteSpace($TaskName) -or $TaskName -notmatch '^[A-Za-z0-9._ -]+$') {
+    throw "Invalid task name '$TaskName'. Allowed characters: letters, digits, spaces, ., _, - (no slashes)."
 }
-if ($Remote -notmatch '^[A-Za-z0-9._/-]+$') {
-    throw "Invalid remote name '$Remote'. Allowed characters: letters, digits, ., _, /, -."
+if ($Branch -notmatch '^[A-Za-z0-9][A-Za-z0-9._/-]*$' -or $Branch -match '\.\.' -or $Branch.EndsWith('.') -or $Branch.EndsWith('/')) {
+    throw "Invalid branch name '$Branch'. Allowed characters: letters, digits, ., _, /, - (must start with letter/digit, no '..', trailing '.' or '/')."
+}
+if ($Remote -notmatch '^[A-Za-z0-9][A-Za-z0-9._/-]*$' -or $Remote -match '\.\.' -or $Remote.EndsWith('.') -or $Remote.EndsWith('/')) {
+    throw "Invalid remote name '$Remote'. Allowed characters: letters, digits, ., _, /, - (must start with letter/digit, no '..', trailing '.' or '/')."
 }
 
-$cleanVault = $VaultPath.Trim().Trim('"')
-if ($cleanVault -notmatch '^[A-Za-z]:\\$') { $cleanVault = $cleanVault.TrimEnd('\', '/') }
+$cleanVault = $VaultPath.Trim().Trim('"', "'")
+if ($cleanVault -match '^[A-Za-z]:[/\\]*$') {
+    $cleanVault = $cleanVault.Substring(0, 2) + '\'
+} else {
+    $cleanVault = $cleanVault.TrimEnd('\', '/')
+}
 if (-not (Test-Path -LiteralPath $cleanVault -PathType Container)) {
     throw "Vault folder not found: $cleanVault"
 }

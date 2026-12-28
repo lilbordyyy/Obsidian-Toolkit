@@ -5,6 +5,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+if ([string]::IsNullOrWhiteSpace($TaskName) -or $TaskName -notmatch '^[A-Za-z0-9._ -]+$') {
+    throw "Invalid task name '$TaskName'. Allowed characters: letters, digits, spaces, ., _, - (no slashes)."
+}
+
 $sched = New-Object -ComObject Schedule.Service
 $sched.Connect()
 $folder = $sched.GetFolder('\')

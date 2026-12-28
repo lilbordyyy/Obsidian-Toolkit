@@ -6,12 +6,46 @@ on:
   pull_request:
     branches: [main]
 
+permissions: {}
+
 jobs:
   parse:
+    permissions:
+      contents: read
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check ASCII & .cmd CRLF invariants
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Recurse -File | Where-Object { $_.Extension -in '.ps1', '.cmd' }
+          $errors = @()
+          foreach ($file in $files) {
+            $bytes = [System.IO.File]::ReadAllBytes($file.FullName)
+            for ($i = 0; $i -lt $bytes.Length; $i++) {
+              if ($bytes[$i] -gt 0x7F) {
+                $errors += "Non-ASCII byte 0x$($bytes[$i].ToString('X2')) at offset $i in $($file.FullName)"
+                break
+              }
+            }
+            if ($file.Extension -ieq '.cmd') {
+              for ($i = 0; $i -lt $bytes.Length; $i++) {
+                if ($bytes[$i] -eq 0x0A -and ($i -eq 0 -or $bytes[$i - 1] -ne 0x0D)) {
+                  $errors += "Bare LF (expected CRLF) at offset $i in $($file.FullName)"
+                  break
+                }
+              }
+            }
+          }
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_ }
+            exit 1
+          }
+          Write-Host "OK (ASCII & CRLF): $($files.Count) file(s) checked"
 
       - name: Parse all .ps1 files (PowerShell 7)
         shell: pwsh

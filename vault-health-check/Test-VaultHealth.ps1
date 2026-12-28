@@ -3,7 +3,9 @@ param(
     [string]$VaultPath,
     [string]$BackupDir = '',
     [string]$IndexFile = '',
+    [ValidateRange(1, 1000000)]
     [int]$MaxIndexLines = 50,
+    [ValidateRange(0, 1048576)]
     [int]$MaxFileSizeMB = 10,
     [switch]$SkipLinks,
     [switch]$SkipOrphans,
@@ -51,8 +53,24 @@ function Test-JsonText {
     }
 }
 
-$cleanVault = $VaultPath.Trim().Trim('"')
-if ($cleanVault -notmatch '^[A-Za-z]:\\$') { $cleanVault = $cleanVault.TrimEnd('\', '/') }
+if ($Branch -notmatch '^[A-Za-z0-9][A-Za-z0-9._/-]*$' -or $Branch -match '\.\.' -or $Branch.EndsWith('.') -or $Branch.EndsWith('/')) {
+    Write-Host "[FAIL] Invalid branch name '$Branch'. Allowed characters: letters, digits, ., _, /, - (must start with letter/digit, no '..', trailing '.' or '/')."
+    exit 1
+}
+if ($Remote -notmatch '^[A-Za-z0-9][A-Za-z0-9._/-]*$' -or $Remote -match '\.\.' -or $Remote.EndsWith('.') -or $Remote.EndsWith('/')) {
+    Write-Host "[FAIL] Invalid remote name '$Remote'. Allowed characters: letters, digits, ., _, /, - (must start with letter/digit, no '..', trailing '.' or '/')."
+    exit 1
+}
+
+$cleanVault = $VaultPath.Trim().Trim('"', "'")
+if ($cleanVault -match '^[A-Za-z]:[/\\]*$') {
+    $cleanVault = $cleanVault.Substring(0, 2) + '\'
+} else {
+    $cleanVault = $cleanVault.TrimEnd('\', '/')
+}
+if ($BackupDir) {
+    $BackupDir = $BackupDir.Trim().Trim('"', "'")
+}
 if (-not (Test-Path -LiteralPath $cleanVault -PathType Container)) {
     Write-Host "[FAIL] Vault path not found: $cleanVault"
     exit 1
@@ -73,13 +91,16 @@ $largeFiles = New-Object 'System.Collections.Generic.List[System.IO.FileInfo]'
 
 $dirStack = New-Object 'System.Collections.Generic.Stack[System.IO.DirectoryInfo]'
 $obsStack = New-Object 'System.Collections.Generic.Stack[bool]'
+$depthStack = New-Object 'System.Collections.Generic.Stack[int]'
 $dirStack.Push((New-Object System.IO.DirectoryInfo $vaultRoot))
 $obsStack.Push($false)
-$isRoot = $true
+$depthStack.Push(0)
 
 while ($dirStack.Count -gt 0) {
     $curDir = $dirStack.Pop()
     $inObsidian = $obsStack.Pop()
+    $curDepth = $depthStack.Pop()
+    $isRoot = ($curDepth -eq 0)
     try {
         foreach ($f in $curDir.EnumerateFiles()) {
             if ($f.Length -gt $limitBytes) {
@@ -99,18 +120,27 @@ while ($dirStack.Count -gt 0) {
     } catch {
         # Skip unreadable directories/files
     }
+    if ($curDepth -ge 64) {
+        continue
+    }
     try {
         foreach ($sub in $curDir.EnumerateDirectories()) {
-            if ($isRoot -and ($sub.Name -ieq '.git' -or $sub.Name -ieq '.trash')) {
+            if ($sub.Name -ieq '.git' -or $sub.Name -ieq '.trash') {
                 continue
+            }
+            if (($sub.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                $linkType = (Get-Item -LiteralPath $sub.FullName -Force -ErrorAction SilentlyContinue).LinkType
+                if ($linkType -eq 'SymbolicLink' -or $linkType -eq 'Junction') {
+                    continue
+                }
             }
             $dirStack.Push($sub)
             $obsStack.Push(($inObsidian -or ($isRoot -and $sub.Name -ieq '.obsidian')))
+            $depthStack.Push($curDepth + 1)
         }
     } catch {
         # Skip unreadable directories
     }
-    $isRoot = $false
 }
 
 # 1. Obsidian JSON validity
@@ -264,7 +294,7 @@ if (-not $SkipLinks -or -not $SkipOrphans) {
                 $targetLower.Substring(0, $targetLower.Length - 3)
             } else { $targetLower }
 
-            $exists = $validTargets.Contains($target) -or $validTargets.Contains($targetNoExt)
+            $exists = $validTargets.Contains($target)
             if (-not $exists) {
                 $brokenLinks.Add("$($n.RelPath) -> [[$rawLink]]")
             } elseif (-not $SkipOrphans) {
@@ -336,7 +366,7 @@ if ($IndexFile) {
     if (-not $normIdxPath.EndsWith('.md', [System.StringComparison]::OrdinalIgnoreCase)) { $normIdxPath += '.md' }
     $idxPath = Join-Path $vaultRoot $normIdxPath
     if (Test-Path -LiteralPath $idxPath -PathType Leaf) {
-        $lines = @(Get-Content -LiteralPath $idxPath -Encoding UTF8).Count
+        $lines = [System.IO.File]::ReadAllLines($idxPath, [System.Text.Encoding]::UTF8).Length
         $status = if ($lines -lt $MaxIndexLines) { 'PASS' } else { $fails++; 'FAIL' }
         Write-Host "[$status] $normIdxPath lines: $lines (cap <$MaxIndexLines)"
     } else {
@@ -374,20 +404,26 @@ if ($TaskNames.Count -gt 0) {
         if ($null -ne $t) {
             $stateInt = [int]$t.State
             $stateText = if ($stateNames.ContainsKey($stateInt)) { $stateNames[$stateInt] } else { $stateInt.ToString() }
-            $lastResult = [int]$t.LastTaskResult
+            $lastResult = $null
+            try {
+                $lastResult = [int64]$t.LastTaskResult
+            } catch {
+                $lastResult = $null
+            }
             $nextRun = $t.NextRunTime
             if ($stateText -eq 'Disabled') {
                 $warns++
                 Write-Host "[WARN] Task $tn : State=Disabled"
             } elseif ($stateText -eq 'Running') {
                 Write-Host "[INFO] Task $tn : State=Running, Next=$nextRun"
-            } elseif ($lastResult -eq 267011) {
+            } elseif ($null -ne $lastResult -and $lastResult -eq 267011) {
                 Write-Host "[INFO] Task $tn : State=$stateText, has not run yet, Next=$nextRun"
-            } elseif ($stateText -eq 'Ready' -and $lastResult -eq 0) {
+            } elseif ($stateText -eq 'Ready' -and $null -ne $lastResult -and $lastResult -eq 0) {
                 Write-Host "[PASS] Task $tn : State=$stateText, LastResult=0, Next=$nextRun"
             } else {
                 $warns++
-                Write-Host "[WARN] Task $tn : State=$stateText, LastResult=$lastResult, Next=$nextRun"
+                $lrText = if ($null -ne $lastResult) { $lastResult } else { 'unknown' }
+                Write-Host "[WARN] Task $tn : State=$stateText, LastResult=$lrText, Next=$nextRun"
             }
         } else {
             $fails++

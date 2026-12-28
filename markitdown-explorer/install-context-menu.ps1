@@ -12,7 +12,7 @@ if (-not (Test-Path -LiteralPath $convertScript)) {
 }
 
 function Find-MarkItDown {
-    $cmd = Get-Command markitdown -ErrorAction SilentlyContinue
+    $cmd = Get-Command markitdown -CommandType Application -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
     $localExe = Join-Path $env:USERPROFILE '.local\bin\markitdown.exe'
     if (Test-Path -LiteralPath $localExe) { return $localExe }
@@ -27,47 +27,72 @@ function Find-Uv {
     foreach ($c in $candidates) {
         if (Test-Path -LiteralPath $c) { return $c }
     }
-    $cmd = Get-Command uv -ErrorAction SilentlyContinue
+    $cmd = Get-Command uv -CommandType Application -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
     return $null
 }
 
+function Invoke-ExternalTool {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$FilePath,
+        [string[]]$Arguments = @()
+    )
+    $prevErr = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $global:LASTEXITCODE = 0
+        & $FilePath @Arguments
+        return $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevErr
+    }
+}
+
 if (-not (Find-MarkItDown)) {
-    $doInstall = $AutoInstall.IsPresent
-    if (-not $doInstall) {
-        $reply = Read-Host 'MarkItDown CLI not found. Install automatically via winget + uv? (y/N)'
-        $doInstall = ($reply -match '^[Yy]')
-    }
-    if ($doInstall) {
-        $uvExe = Find-Uv
-        if (-not $uvExe) {
-            if (Get-Command winget -ErrorAction SilentlyContinue) {
-                Write-Output 'Installing uv via winget...'
-                winget install --id=astral-sh.uv -e --accept-package-agreements --accept-source-agreements
-                if ($LASTEXITCODE -ne 0) {
-                    Write-Warning "winget exited with code $LASTEXITCODE. Install uv manually from https://docs.astral.sh/uv/"
+    if ($WhatIfPreference -or -not $PSCmdlet.ShouldProcess('MarkItDown CLI', 'Check or install MarkItDown CLI via winget + uv')) {
+        Write-Warning 'MarkItDown CLI is not installed yet. Install skipped due to -WhatIf or user cancellation.'
+    } else {
+        $doInstall = $AutoInstall.IsPresent
+        if (-not $doInstall) {
+            $reply = Read-Host 'MarkItDown CLI not found. Install automatically via winget + uv? (y/N)'
+            $doInstall = ($reply -match '^[Yy]')
+        }
+        if ($doInstall) {
+            $uvExe = Find-Uv
+            if (-not $uvExe) {
+                $wingetCmd = Get-Command winget -CommandType Application -ErrorAction SilentlyContinue
+                if ($wingetCmd) {
+                    Write-Output 'Installing uv via winget...'
+                    $wingetExit = Invoke-ExternalTool -FilePath $wingetCmd.Source -Arguments @('install', '--id=astral-sh.uv', '-e', '--accept-package-agreements', '--accept-source-agreements')
+                    if ($wingetExit -ne 0) {
+                        Write-Warning "winget exited with code $wingetExit. Install uv manually from https://docs.astral.sh/uv/"
+                    }
+                    # Refresh PATH from Machine + User registry so newly installed uv is found
+                    $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+                    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+                    $env:Path = "$machinePath;$userPath"
+                    $uvExe = Find-Uv
+                } else {
+                    Write-Warning 'winget not found. Install uv manually from https://docs.astral.sh/uv/ and then run: uv tool install "markitdown[pdf,docx,pptx,xlsx]"'
                 }
-                # Refresh PATH from Machine + User registry so newly installed uv is found
-                $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
-                $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-                $env:Path = "$machinePath;$userPath"
-                $uvExe = Find-Uv
-            } else {
-                Write-Warning 'winget not found. Install uv manually from https://docs.astral.sh/uv/ and then run: uv tool install "markitdown[pdf,docx,pptx,xlsx]"'
+            }
+            if ($uvExe) {
+                Write-Output 'Installing MarkItDown CLI with PDF/Office extras via uv...'
+                $uvInstallExit = Invoke-ExternalTool -FilePath $uvExe -Arguments @('tool', 'install', 'markitdown[pdf,docx,pptx,xlsx]')
+                if ($uvInstallExit -ne 0) {
+                    Write-Warning "uv tool install failed with exit code $uvInstallExit."
+                } else {
+                    $uvShellExit = Invoke-ExternalTool -FilePath $uvExe -Arguments @('tool', 'update-shell')
+                    if ($uvShellExit -ne 0) {
+                        Write-Warning "uv tool update-shell exited with code $uvShellExit."
+                    }
+                }
             }
         }
-        if ($uvExe) {
-            Write-Output 'Installing MarkItDown CLI with PDF/Office extras via uv...'
-            & $uvExe tool install 'markitdown[pdf,docx,pptx,xlsx]'
-            if ($LASTEXITCODE -ne 0) {
-                Write-Warning "uv tool install failed with exit code $LASTEXITCODE."
-            } else {
-                & $uvExe tool update-shell
-            }
+        if (-not (Find-MarkItDown)) {
+            Write-Warning 'MarkItDown CLI is not installed yet. Install it later with: uv tool install "markitdown[pdf,docx,pptx,xlsx]"'
         }
-    }
-    if (-not (Find-MarkItDown)) {
-        Write-Warning 'MarkItDown CLI is not installed yet. Install it later with: uv tool install "markitdown[pdf,docx,pptx,xlsx]"'
     }
 }
 
@@ -78,6 +103,9 @@ foreach ($rawExt in $Extensions) {
     $ext = $rawExt.Trim()
     if (-not $ext) { continue }
     if (-not $ext.StartsWith('.')) { $ext = ".$ext" }
+    if ($ext -notmatch '^\.[A-Za-z0-9_-]+$') {
+        throw "Invalid file extension '$rawExt'. Extensions must contain only letters, digits, underscores, or hyphens."
+    }
     $shellKey = "HKCU:\Software\Classes\SystemFileAssociations\$ext\shell\MarkItDown"
     $cmdKey = "$shellKey\command"
     if ($PSCmdlet.ShouldProcess($shellKey, "Register MarkItDown context menu for $ext")) {
