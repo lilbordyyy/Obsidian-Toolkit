@@ -1,7 +1,12 @@
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [string[]]$Extensions = @('.pdf', '.docx', '.pptx', '.xlsx'),
-    [switch]$AutoInstall
+    [switch]$IncludeExtraFormats,
+    [string]$OutputDir = '',
+    [switch]$Frontmatter,
+    [switch]$Recursive,
+    [switch]$AutoInstall,
+    [string]$RegistryRoot = 'HKCU:\Software\Classes'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -9,6 +14,66 @@ $ErrorActionPreference = 'Stop'
 $convertScript = Join-Path $PSScriptRoot 'convert-to-markdown.ps1'
 if (-not (Test-Path -LiteralPath $convertScript)) {
     throw "convert-to-markdown.ps1 not found at $convertScript"
+}
+
+if ([string]::IsNullOrWhiteSpace($RegistryRoot) -or $RegistryRoot -notmatch '^HKCU:\\') {
+    throw "Invalid RegistryRoot '$RegistryRoot'. Installs must remain strictly user-scoped under HKCU:\."
+}
+$cleanRegRoot = $RegistryRoot.TrimEnd('\')
+
+$resolvedOutputDir = ''
+if (-not [string]::IsNullOrWhiteSpace($OutputDir)) {
+    if ($OutputDir -match '[\r\n]') {
+        throw 'Invalid OutputDir: control characters are not allowed.'
+    }
+    $trimmedOut = $OutputDir.Trim()
+    if ($trimmedOut.StartsWith('"') -and $trimmedOut.EndsWith('"') -and $trimmedOut.Length -ge 2) {
+        $trimmedOut = $trimmedOut.Substring(1, $trimmedOut.Length - 2)
+    } elseif ($trimmedOut.StartsWith("'") -and $trimmedOut.EndsWith("'") -and $trimmedOut.Length -ge 2) {
+        $trimmedOut = $trimmedOut.Substring(1, $trimmedOut.Length - 2)
+    }
+    if ($trimmedOut.IndexOf('"') -ge 0) {
+        throw "Invalid OutputDir '$OutputDir'. Double quotes are not allowed inside the path."
+    }
+    if ($trimmedOut -match '^[A-Za-z]:[/\\]*$') {
+        $trimmedOut = $trimmedOut.Substring(0, 2) + '\'
+    } else {
+        $trimmedOut = $trimmedOut.TrimEnd('\', '/')
+    }
+    if (-not (Test-Path -LiteralPath $trimmedOut -PathType Container)) {
+        throw "OutputDir folder not found: $trimmedOut"
+    }
+    $resolvedOutputDir = (Resolve-Path -LiteralPath $trimmedOut).ProviderPath
+    if ($resolvedOutputDir -notmatch '^[A-Za-z]:\\$') {
+        $resolvedOutputDir = $resolvedOutputDir.TrimEnd('\', '/')
+    }
+}
+
+$rawExtList = New-Object 'System.Collections.Generic.List[string]'
+foreach ($rawExt in $Extensions) {
+    if ($null -eq $rawExt) { continue }
+    foreach ($piece in $rawExt.Split(',')) {
+        $rawExtList.Add($piece)
+    }
+}
+if ($IncludeExtraFormats) {
+    foreach ($extraExt in @('.epub', '.html', '.htm', '.csv')) {
+        $rawExtList.Add($extraExt)
+    }
+}
+
+$seenExt = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+$normalizedExtensions = New-Object 'System.Collections.Generic.List[string]'
+foreach ($rawExt in $rawExtList) {
+    $ext = $rawExt.Trim()
+    if (-not $ext) { continue }
+    if (-not $ext.StartsWith('.')) { $ext = ".$ext" }
+    if ($ext -notmatch '^\.[A-Za-z0-9_-]+$') {
+        throw "Invalid file extension '$rawExt'. Extensions must contain only letters, digits, underscores, or hyphens."
+    }
+    if ($seenExt.Add($ext)) {
+        $normalizedExtensions.Add($ext)
+    }
 }
 
 function Find-MarkItDown {
@@ -97,24 +162,54 @@ if (-not (Find-MarkItDown)) {
 }
 
 $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-$cmdValue = "`"$psExe`" -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$convertScript`" -InputPath `"%1`""
+$commonFlags = ''
+if ($resolvedOutputDir) {
+    # Escape trailing backslash (e.g. drive root D:\) so it does not escape the closing quote in powershell.exe args
+    $cliOutputDir = if ($resolvedOutputDir.EndsWith('\')) { "$resolvedOutputDir\" } else { $resolvedOutputDir }
+    $commonFlags += " -OutputDir `"$cliOutputDir`""
+}
+if ($Frontmatter) {
+    $commonFlags += ' -Frontmatter'
+}
 
-foreach ($rawExt in $Extensions) {
-    $ext = $rawExt.Trim()
-    if (-not $ext) { continue }
-    if (-not $ext.StartsWith('.')) { $ext = ".$ext" }
-    if ($ext -notmatch '^\.[A-Za-z0-9_-]+$') {
-        throw "Invalid file extension '$rawExt'. Extensions must contain only letters, digits, underscores, or hyphens."
-    }
-    $shellKey = "HKCU:\Software\Classes\SystemFileAssociations\$ext\shell\MarkItDown"
+# Place -InputPath last so drive-root %1/%V trailing backslashes cannot swallow subsequent flags
+$fileCmdValue = "`"$psExe`" -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$convertScript`"$commonFlags -InputPath `"%1`""
+
+foreach ($ext in $normalizedExtensions) {
+    $shellKey = "$cleanRegRoot\SystemFileAssociations\$ext\shell\MarkItDown"
     $cmdKey = "$shellKey\command"
     if ($PSCmdlet.ShouldProcess($shellKey, "Register MarkItDown context menu for $ext")) {
         New-Item -Path $cmdKey -Force | Out-Null
         Set-ItemProperty -LiteralPath $shellKey -Name '(Default)' -Value 'Convert to Markdown (MarkItDown)'
-        Set-ItemProperty -LiteralPath $cmdKey -Name '(Default)' -Value $cmdValue
+        Set-ItemProperty -LiteralPath $cmdKey -Name '(Default)' -Value $fileCmdValue
         Write-Output "Registered context menu for $ext"
     }
 }
 
-Write-Output 'Done. Right-click (or Shift+Right-click on Windows 11) a supported file to convert it.'
+if ($normalizedExtensions.Count -gt 0) {
+    $extCsv = $normalizedExtensions -join ','
+    $folderFlags = $commonFlags
+    if ($Recursive) {
+        $folderFlags += ' -Recursive'
+    }
+    $folderFlags += " -Extensions `"$extCsv`""
+
+    $dirTargets = @(
+        @{ Key = "$cleanRegRoot\Directory\shell\MarkItDownFolder"; Arg = '%1'; Label = 'folder' },
+        @{ Key = "$cleanRegRoot\Directory\Background\shell\MarkItDownFolder"; Arg = '%V'; Label = 'folder background' }
+    )
+    foreach ($dt in $dirTargets) {
+        $shellKey = $dt.Key
+        $cmdKey = "$shellKey\command"
+        $folderCmdValue = "`"$psExe`" -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$convertScript`"$folderFlags -InputPath `"$($dt.Arg)`""
+        if ($PSCmdlet.ShouldProcess($shellKey, "Register MarkItDown $($dt.Label) context menu")) {
+            New-Item -Path $cmdKey -Force | Out-Null
+            Set-ItemProperty -LiteralPath $shellKey -Name '(Default)' -Value 'Convert folder to Markdown (MarkItDown)'
+            Set-ItemProperty -LiteralPath $cmdKey -Name '(Default)' -Value $folderCmdValue
+            Write-Output "Registered context menu for $($dt.Label)"
+        }
+    }
+}
+
+Write-Output 'Done. Right-click (or Shift+Right-click on Windows 11) a supported file or folder to convert it.'
 Write-Output 'Note: Do not move or delete this folder after installing, or run uninstall-context-menu.ps1 first.'
