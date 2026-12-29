@@ -21,7 +21,7 @@ function Format-CleanPath {
     if ($null -eq $RawPath) { return '' }
     $cleaned = $RawPath.Trim().Trim('"', "'")
     if (-not $cleaned) { return '' }
-    if ($cleaned -match '^[A-Za-z]:[/\\]?$' -or $cleaned -match '^[A-Za-z]:[/\\]+$') {
+    if ($cleaned -match '^[A-Za-z]:[/\\]*$') {
         return ($cleaned.Substring(0, 2) + '\')
     }
     return $cleaned.TrimEnd('\', '/')
@@ -191,9 +191,16 @@ function Get-DiscoveredVaults {
                 $rawVaultPath = Get-MapValue -Container $value -Key 'path'
                 $rawOpen = Get-MapValue -Container $value -Key 'open'
                 $rawTs = Get-MapValue -Container $value -Key 'ts'
-                $open = if ($null -ne $rawOpen) { [bool]$rawOpen } else { $false }
+                $open = if ($rawOpen -is [bool]) { $rawOpen } else { $false }
                 $timestamp = [long]0
-                if ($null -ne $rawTs) { [void][long]::TryParse([string]$rawTs, [ref]$timestamp) }
+                if ($null -ne $rawTs) {
+                    [void][long]::TryParse(
+                        [string]$rawTs,
+                        [System.Globalization.NumberStyles]::Integer,
+                        [System.Globalization.CultureInfo]::InvariantCulture,
+                        [ref]$timestamp
+                    )
+                }
                 if (-not ($rawVaultPath -is [string])) { continue }
                 $vaultPath = Format-CleanPath -RawPath $rawVaultPath
                 if (-not $vaultPath) { continue }
@@ -344,7 +351,7 @@ function Get-VaultPathFromPicker {
         return (Read-CleanPath $ManualPrompt)
     }
     $directPath = Format-CleanPath -RawPath $selection
-    if ($directPath -match '^[A-Za-z]:\\' -or $directPath.StartsWith('\\', [System.StringComparison]::Ordinal)) {
+    if ($directPath -match '^[A-Za-z]:[/\\]' -or $directPath.StartsWith('\\', [System.StringComparison]::Ordinal)) {
         return $directPath
     }
     Write-Host 'Choose a listed number, M, a full path, or 0.' -ForegroundColor Yellow
@@ -449,6 +456,7 @@ while ($true) {
                 $remoteRaw = Read-Host 'Git remote (press Enter for origin)'
                 $remote = if ($remoteRaw -and $remoteRaw.Trim()) { $remoteRaw.Trim() } else { 'origin' }
                 $hideRaw = Read-Host 'Hide note filenames from commit messages? (Y/n)'
+                $hideRaw = if ($null -ne $hideRaw) { $hideRaw.Trim() } else { '' }
                 $noFilenames = -not ($hideRaw -match '^[Nn]')
                 $setupState = Test-VaultGitSetup -Path $vaultPath -RemoteName $remote
                 if (-not $setupState.HasGit -or -not $setupState.HasRemote) {
@@ -522,6 +530,9 @@ while ($true) {
                             }
                         }
                         if ($null -eq $selectedTask) { return }
+                        if ($selectedTask.State -eq 'Disabled') {
+                            throw 'The selected sync task is disabled. Enable it in Task Scheduler or choose V to sync a vault directly.'
+                        }
                         $selectedTask.Task.Run($null) | Out-Null
                         Write-Host "Started scheduled sync task '$($selectedTask.Name)'."
                         return

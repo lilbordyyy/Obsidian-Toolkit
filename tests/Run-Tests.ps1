@@ -598,7 +598,7 @@ exit /b 2
     # ------------------------------------------------------------
     Register-Test 'Setup & install-hourly-task preserve drive-root handling' {
         $setupText = Get-Content -LiteralPath $setupScript -Raw -Encoding UTF8
-        Assert-Contains $setupText '^[A-Za-z]:[/\\]?$' 'setup.ps1 missing drive-root preservation regex'
+        Assert-Contains $setupText '^[A-Za-z]:[/\\]*$' 'setup.ps1 missing drive-root preservation regex'
 
         $installText = Get-Content -LiteralPath $installTaskScript -Raw -Encoding UTF8
         Assert-Contains $installText '$cliVault' 'install-hourly-task.ps1 missing drive-root quote escaping'
@@ -662,6 +662,70 @@ exit /b 2
         Assert-Contains $res.Output '=== Vault Health Check'
         Assert-Contains $res.Output '=== OVERALL: PASS'
         Assert-True ($res.Output.IndexOf('missing-vault', [System.StringComparison]::Ordinal) -lt 0) 'Missing vault folder appeared in the picker.'
+    }
+
+    Register-Test 'Setup: accepts forward-slash direct vault paths from the picker' {
+        $appData = Join-Path $tempRoot 'appdata-forward-slash-picker'
+        $listedVault = Join-Path $tempRoot 'listed-picker-vault'
+        $directVault = Join-Path $tempRoot 'direct-picker-vault'
+        New-Item -ItemType Directory -Force -Path $listedVault, $directVault | Out-Null
+        Write-Utf8NoBom (Join-Path $directVault '.obsidian\app.json') '{}'
+        $settingsDir = Join-Path $appData 'Obsidian'
+        New-Item -ItemType Directory -Force -Path $settingsDir | Out-Null
+        $settings = [PSCustomObject]@{
+            vaults = [ordered]@{
+                listed = [PSCustomObject]@{ path = $listedVault; ts = 1; open = $false }
+            }
+        } | ConvertTo-Json -Depth 6 -Compress
+        Write-Utf8NoBom (Join-Path $settingsDir 'obsidian.json') $settings
+
+        $forwardPath = $directVault.Replace('\', '/')
+        $res = Invoke-PsScript -ScriptPath $setupScript -EnvOverrides @{ APPDATA = $appData } -StdinText "5`n$forwardPath`n0"
+        Assert-True ($res.ExitCode -eq 0) "Setup picker rejected a forward-slash path: $($res.Output)"
+        Assert-Contains $res.Output '=== Vault Health Check'
+        Assert-Contains $res.Output 'Obsidian JSONs valid: 1/1'
+    }
+
+    Register-Test 'Setup: treats JSON string false as closed when sorting discovered vaults' {
+        $appData = Join-Path $tempRoot 'appdata-open-string-false'
+        $openVault = Join-Path $tempRoot 'open-sort-vault'
+        $falseVault = Join-Path $tempRoot 'string-false-sort-vault'
+        New-Item -ItemType Directory -Force -Path $openVault, $falseVault | Out-Null
+        $settingsDir = Join-Path $appData 'Obsidian'
+        New-Item -ItemType Directory -Force -Path $settingsDir | Out-Null
+        $settings = [PSCustomObject]@{
+            vaults = [ordered]@{
+                stringFalse = [PSCustomObject]@{ path = $falseVault; ts = 999999; open = 'false' }
+                openTrue    = [PSCustomObject]@{ path = $openVault; ts = 1; open = $true }
+            }
+        } | ConvertTo-Json -Depth 6 -Compress
+        Write-Utf8NoBom (Join-Path $settingsDir 'obsidian.json') $settings
+
+        $res = Invoke-PsScript -ScriptPath $setupScript -EnvOverrides @{ APPDATA = $appData } -StdinText "5`n0`n0"
+        Assert-True ($res.ExitCode -eq 0) "Setup vault sorting failed: $($res.Output)"
+        $openPosition = $res.Output.IndexOf("[1] open-sort-vault ($openVault)", [System.StringComparison]::Ordinal)
+        $falsePosition = $res.Output.IndexOf("[2] string-false-sort-vault ($falseVault)", [System.StringComparison]::Ordinal)
+        Assert-True ($openPosition -ge 0 -and $falsePosition -gt $openPosition) 'A JSON string "false" vault sorted above an open true vault.'
+    }
+
+    Register-Test 'Setup: option 3 offers Git wizard for a non-Git vault and aborts on decline' {
+        $appData = Join-Path $tempRoot 'appdata-non-git-wizard-decline'
+        $vault = Join-Path $tempRoot 'non-git-wizard-decline'
+        New-Item -ItemType Directory -Force -Path $vault | Out-Null
+        $settingsDir = Join-Path $appData 'Obsidian'
+        New-Item -ItemType Directory -Force -Path $settingsDir | Out-Null
+        $settings = [PSCustomObject]@{
+            vaults = [ordered]@{
+                vault = [PSCustomObject]@{ path = $vault; ts = 1; open = $false }
+            }
+        } | ConvertTo-Json -Depth 6 -Compress
+        Write-Utf8NoBom (Join-Path $settingsDir 'obsidian.json') $settings
+
+        $res = Invoke-PsScript -ScriptPath $setupScript -EnvOverrides @{ APPDATA = $appData } -StdinText "3`n1`n`n`n`n`nY`nn`n0"
+        Assert-True ($res.ExitCode -eq 0) "Setup did not abort cleanly after declining Git setup: $($res.Output)"
+        Assert-Contains (Get-Content -LiteralPath $setupScript -Raw -Encoding UTF8) 'This vault lacks a Git repository or the selected remote. Run the Git setup wizard now? (Y/n)'
+        Assert-Contains $res.Output 'Git setup is incomplete'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $vault '.git'))) 'Declining the Git wizard initialized a repository.'
     }
 
     Register-Test 'Setup: missing or corrupt Obsidian settings return an empty vault list' {
@@ -924,6 +988,80 @@ exit /b 2
             $badUrl = Invoke-PsScript -ScriptPath $initializeVaultGitScript -Arguments ($baseArgs + @('-RemoteUrl', '-option'))
             Assert-True ($badUrl.ExitCode -ne 0) 'Initialize-VaultGit accepted a leading-hyphen RemoteUrl.'
             Assert-Contains $badUrl.Output 'RemoteUrl cannot begin with a hyphen'
+        }
+
+        Register-Test 'Initialize-VaultGit: rejects whitespace identity and ignores whitespace remote URLs' {
+            $emptyGlobalConfig = Join-Path $tempRoot 'empty-gitconfig'
+            Write-Utf8NoBom $emptyGlobalConfig ''
+            $gitConfigEnv = @{
+                GIT_CONFIG_GLOBAL   = $emptyGlobalConfig
+                GIT_CONFIG_NOSYSTEM = '1'
+            }
+            $commonArgs = @(
+                '-NonInteractive',
+                '-LogPath', (Join-Path $tempRoot 'initialize-whitespace.log')
+            )
+
+            $nameVault = Join-Path $tempRoot 'initialize-whitespace-name'
+            New-Item -ItemType Directory -Force -Path $nameVault | Out-Null
+            $blankName = Invoke-PsScript -ScriptPath $initializeVaultGitScript -Arguments (@(
+                '-VaultPath', $nameVault,
+                '-UserName', '   ',
+                '-UserEmail', 'valid@example.invalid'
+            ) + $commonArgs) -EnvOverrides $gitConfigEnv
+            Assert-True ($blankName.ExitCode -ne 0) 'Initialize-VaultGit accepted a whitespace-only UserName.'
+            Assert-Contains $blankName.Output 'Git user.name is missing'
+            $nameConfig = Invoke-TestGit @('-C', $nameVault, 'config', '--local', '--get', 'user.name')
+            Assert-True ($nameConfig.ExitCode -ne 0) 'Whitespace-only UserName created an empty repo-local config value.'
+
+            $emailVault = Join-Path $tempRoot 'initialize-whitespace-email'
+            New-Item -ItemType Directory -Force -Path $emailVault | Out-Null
+            $blankEmail = Invoke-PsScript -ScriptPath $initializeVaultGitScript -Arguments (@(
+                '-VaultPath', $emailVault,
+                '-UserName', 'Valid User',
+                '-UserEmail', '   '
+            ) + $commonArgs) -EnvOverrides $gitConfigEnv
+            Assert-True ($blankEmail.ExitCode -ne 0) 'Initialize-VaultGit accepted a whitespace-only UserEmail.'
+            Assert-Contains $blankEmail.Output 'Git user.email is missing'
+            $emailConfig = Invoke-TestGit @('-C', $emailVault, 'config', '--local', '--get', 'user.email')
+            Assert-True ($emailConfig.ExitCode -ne 0) 'Whitespace-only UserEmail created an empty repo-local config value.'
+
+            $remoteVault = Join-Path $tempRoot 'initialize-whitespace-remote'
+            New-Item -ItemType Directory -Force -Path $remoteVault | Out-Null
+            $blankRemote = Invoke-PsScript -ScriptPath $initializeVaultGitScript -Arguments (@(
+                '-VaultPath', $remoteVault,
+                '-UserName', 'Valid User',
+                '-UserEmail', 'valid@example.invalid',
+                '-RemoteUrl', '   '
+            ) + $commonArgs) -EnvOverrides $gitConfigEnv
+            Assert-True ($blankRemote.ExitCode -eq 0) "Whitespace-only RemoteUrl was not ignored: $($blankRemote.Output)"
+            Assert-Contains $blankRemote.Output 'No ''origin'' remote is configured'
+            $remoteList = Invoke-TestGit @('-C', $remoteVault, 'remote')
+            Assert-True ($remoteList.ExitCode -eq 0 -and [string]::IsNullOrWhiteSpace($remoteList.Output)) "Whitespace-only RemoteUrl added a remote: $($remoteList.Output)"
+        }
+
+        Register-Test 'Initialize-VaultGit: aborts cleanly when an existing repository has detached HEAD' {
+            $vault = Join-Path $tempRoot 'initialize-detached-head'
+            New-Item -ItemType Directory -Force -Path $vault | Out-Null
+            [void](Invoke-TestGit @('-C', $vault, 'init', '-b', 'main'))
+            Write-Utf8NoBom (Join-Path $vault 'Note.md') 'detached head test'
+            $commit = Invoke-TestGit @('-C', $vault, '-c', 'user.name=Test User', '-c', 'user.email=test@example.invalid', 'add', '-A')
+            Assert-True ($commit.ExitCode -eq 0) "Could not stage detached-HEAD fixture: $($commit.Output)"
+            $commit = Invoke-TestGit @('-C', $vault, '-c', 'user.name=Test User', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'fixture')
+            Assert-True ($commit.ExitCode -eq 0) "Could not commit detached-HEAD fixture: $($commit.Output)"
+            $detach = Invoke-TestGit @('-C', $vault, 'checkout', '--detach', 'HEAD')
+            Assert-True ($detach.ExitCode -eq 0) "Could not detach fixture HEAD: $($detach.Output)"
+
+            $res = Invoke-PsScript -ScriptPath $initializeVaultGitScript -Arguments @(
+                '-VaultPath', $vault,
+                '-UserName', 'Valid User',
+                '-UserEmail', 'valid@example.invalid',
+                '-NonInteractive',
+                '-SkipInitialSync',
+                '-LogPath', (Join-Path $tempRoot 'initialize-detached.log')
+            )
+            Assert-True ($res.ExitCode -ne 0) 'Initialize-VaultGit accepted a detached HEAD.'
+            Assert-Contains $res.Output 'existing Git repository has a detached HEAD'
         }
     }
 
@@ -1557,7 +1695,7 @@ Body with no closing fence.
 
     Register-Test 'Drive-root D:/ normalization parity across sync, init, install-hourly-task, and Test-VaultHealth' {
         $pattern = '^[A-Za-z]:[/\\]*$'
-        foreach ($p in @($syncScript, $initializeVaultGitScript, $installTaskScript, $vaultCheckScript)) {
+        foreach ($p in @($syncScript, $initializeVaultGitScript, $installTaskScript, $vaultCheckScript, $setupScript)) {
             $text = Get-Content -LiteralPath $p -Raw -Encoding UTF8
             Assert-Contains $text $pattern "$p missing drive-root normalization regex"
         }

@@ -57,6 +57,31 @@ function Invoke-GitCapture {
     }
 }
 
+function Invoke-GitCaptureWithUtf8OutputEncoding {
+    param(
+        [string]$GitExe,
+        [string[]]$GitArgs
+    )
+    $previousOutputEncoding = $null
+    try {
+        try {
+            $previousOutputEncoding = [Console]::OutputEncoding
+            [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+        } catch {
+            $previousOutputEncoding = $null
+        }
+        return (Invoke-GitCapture -GitExe $GitExe -GitArgs $GitArgs)
+    } finally {
+        if ($null -ne $previousOutputEncoding) {
+            try {
+                [Console]::OutputEncoding = $previousOutputEncoding
+            } catch {
+                Write-Warning "Could not restore console output encoding: $($_.Exception.Message)"
+            }
+        }
+    }
+}
+
 function Get-NormalizedLocalPath {
     param([string]$Path)
     $cleaned = $Path.Trim().Replace('/', '\')
@@ -115,7 +140,10 @@ if ($Branch -notmatch '^[A-Za-z0-9][A-Za-z0-9._/-]*$' -or $Branch -match '\.\.' 
 if ($Remote -notmatch '^[A-Za-z0-9][A-Za-z0-9._/-]*$' -or $Remote -match '\.\.' -or $Remote.EndsWith('.') -or $Remote.EndsWith('/')) {
     throw "Invalid remote name '$Remote'. Allowed characters: letters, digits, ., _, /, - (must start with letter/digit, no '..', trailing '.' or '/')."
 }
-if ($RemoteUrl -and $RemoteUrl.TrimStart().StartsWith('-', [System.StringComparison]::Ordinal)) {
+$UserName = if ([string]::IsNullOrWhiteSpace($UserName)) { '' } else { $UserName.Trim() }
+$UserEmail = if ([string]::IsNullOrWhiteSpace($UserEmail)) { '' } else { $UserEmail.Trim() }
+$RemoteUrl = if ([string]::IsNullOrWhiteSpace($RemoteUrl)) { '' } else { $RemoteUrl.Trim() }
+if (-not [string]::IsNullOrWhiteSpace($RemoteUrl) -and $RemoteUrl.StartsWith('-', [System.StringComparison]::Ordinal)) {
     throw 'RemoteUrl cannot begin with a hyphen.'
 }
 
@@ -155,8 +183,13 @@ if ($WhatIfPreference -or -not $PSCmdlet.ShouldProcess($resolvedVault, 'Initiali
 
 $git = Find-Git
 $existingGit = Test-Path -LiteralPath (Join-Path $resolvedVault '.git')
-if (-not $existingGit) {
-    $parentRootResult = Invoke-GitCapture -GitExe $git -GitArgs @('-C', $resolvedVault, 'rev-parse', '--show-toplevel')
+if ($existingGit) {
+    $headResult = Invoke-GitCapture -GitExe $git -GitArgs @('-C', $resolvedVault, 'symbolic-ref', '-q', 'HEAD')
+    if ($headResult.ExitCode -ne 0) {
+        throw 'The existing Git repository has a detached HEAD. Check out a branch before configuring Git sync.'
+    }
+} else {
+    $parentRootResult = Invoke-GitCaptureWithUtf8OutputEncoding -GitExe $git -GitArgs @('-C', $resolvedVault, 'rev-parse', '--show-toplevel')
     if ($parentRootResult.ExitCode -eq 0) {
         $parentRoot = Get-NormalizedLocalPath -Path (($parentRootResult.Output | Out-String).Trim())
         $normalizedVault = Get-NormalizedLocalPath -Path $resolvedVault
@@ -224,34 +257,37 @@ if (-not $existingGit) {
 
 $configuredName = Get-GitValue -GitExe $git -WorkingPath $resolvedVault -GitArgs @('config', 'user.name')
 $configuredEmail = Get-GitValue -GitExe $git -WorkingPath $resolvedVault -GitArgs @('config', 'user.email')
-if (-not $UserName -and -not $configuredName -and -not $NonInteractive) {
+if ([string]::IsNullOrWhiteSpace($UserName) -and -not $configuredName -and -not $NonInteractive) {
     $UserName = Read-Host 'Git user.name'
+    $UserName = if ([string]::IsNullOrWhiteSpace($UserName)) { '' } else { $UserName.Trim() }
 }
-if (-not $UserEmail -and -not $configuredEmail -and -not $NonInteractive) {
+if ([string]::IsNullOrWhiteSpace($UserEmail) -and -not $configuredEmail -and -not $NonInteractive) {
     $UserEmail = Read-Host 'Git user.email (a GitHub noreply address helps protect your email)'
+    $UserEmail = if ([string]::IsNullOrWhiteSpace($UserEmail)) { '' } else { $UserEmail.Trim() }
 }
-if (-not $UserName -and -not $configuredName) {
+if ([string]::IsNullOrWhiteSpace($UserName) -and -not $configuredName) {
     throw 'Git user.name is missing. Supply -UserName or configure git user.name before running with -NonInteractive.'
 }
-if (-not $UserEmail -and -not $configuredEmail) {
+if ([string]::IsNullOrWhiteSpace($UserEmail) -and -not $configuredEmail) {
     throw 'Git user.email is missing. Supply -UserEmail or configure git user.email before running with -NonInteractive.'
 }
-if ($UserName) {
+if (-not [string]::IsNullOrWhiteSpace($UserName)) {
     $nameResult = Invoke-GitCapture -GitExe $git -GitArgs @('-C', $resolvedVault, 'config', '--local', 'user.name', $UserName.Trim())
     if ($nameResult.ExitCode -ne 0) { throw "Could not set repo-local user.name: $(($nameResult.Output | Out-String).Trim())" }
 }
-if ($UserEmail) {
+if (-not [string]::IsNullOrWhiteSpace($UserEmail)) {
     $emailResult = Invoke-GitCapture -GitExe $git -GitArgs @('-C', $resolvedVault, 'config', '--local', 'user.email', $UserEmail.Trim())
     if ($emailResult.ExitCode -ne 0) { throw "Could not set repo-local user.email: $(($emailResult.Output | Out-String).Trim())" }
 }
 
 $remoteResult = Invoke-GitCapture -GitExe $git -GitArgs @('-C', $resolvedVault, 'remote', 'get-url', '--', $Remote)
 $existingRemoteUrl = if ($remoteResult.ExitCode -eq 0) { ($remoteResult.Output | Out-String).Trim() } else { '' }
-if (-not $RemoteUrl -and -not $existingRemoteUrl -and -not $NonInteractive) {
+if ([string]::IsNullOrWhiteSpace($RemoteUrl) -and -not $existingRemoteUrl -and -not $NonInteractive) {
     Write-Host 'Create an empty Private GitHub repository before continuing.'
     $RemoteUrl = Read-Host "Remote URL for '$Remote' (press Enter to configure it later)"
+    $RemoteUrl = if ([string]::IsNullOrWhiteSpace($RemoteUrl)) { '' } else { $RemoteUrl.Trim() }
 }
-if ($RemoteUrl) {
+if (-not [string]::IsNullOrWhiteSpace($RemoteUrl)) {
     $cleanRemoteUrl = $RemoteUrl.Trim()
     if ($cleanRemoteUrl.StartsWith('-', [System.StringComparison]::Ordinal)) {
         throw 'RemoteUrl cannot begin with a hyphen.'
@@ -285,23 +321,34 @@ while ($directories.Count -gt 0) {
     $curDepth = $depths.Pop()
     try {
         foreach ($entry in $directory.EnumerateFileSystemInfos()) {
-            if (($entry.Attributes -band [System.IO.FileAttributes]::Directory) -ne 0) {
-                if (($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                    $linkType = (Get-Item -LiteralPath $entry.FullName -Force -ErrorAction SilentlyContinue).LinkType
-                    if ($linkType -eq 'SymbolicLink' -or $linkType -eq 'Junction') { continue }
+            try {
+                if (($entry.Attributes -band [System.IO.FileAttributes]::Directory) -ne 0) {
+                    if (($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                        $linkItem = Get-Item -LiteralPath $entry.FullName -Force -ErrorAction SilentlyContinue
+                        $linkType = if ($null -ne $linkItem) { $linkItem.LinkType } else { '' }
+                        if ($linkType -eq 'SymbolicLink' -or $linkType -eq 'Junction') { continue }
+                    }
+                    if ($curDepth -lt 64 -and $entry.Name -ine '.git' -and $entry.Name -ine '.trash') {
+                        $directories.Push([System.IO.DirectoryInfo]$entry)
+                        $depths.Push($curDepth + 1)
+                    }
+                } else {
+                    if (($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                        $linkItem = Get-Item -LiteralPath $entry.FullName -Force -ErrorAction SilentlyContinue
+                        if ($null -ne $linkItem -and $linkItem.LinkType -eq 'SymbolicLink') { continue }
+                    }
+                    if ($entry.Length -gt $thresholdBytes) {
+                        $relPath = $entry.FullName.Substring($rootPrefixLen).Replace('\', '/')
+                        $ignoreCheck = Invoke-GitCaptureWithUtf8OutputEncoding -GitExe $git -GitArgs @('-C', $resolvedVault, 'check-ignore', '-q', '--', $relPath)
+                        if ($ignoreCheck.ExitCode -eq 0) { continue }
+                        $largeFiles.Add([PSCustomObject]@{
+                            RelPath = $relPath
+                            SizeMB  = [math]::Round(($entry.Length / 1MB), 1)
+                        })
+                    }
                 }
-                if ($curDepth -lt 64 -and $entry.Name -ine '.git' -and $entry.Name -ine '.trash') {
-                    $directories.Push([System.IO.DirectoryInfo]$entry)
-                    $depths.Push($curDepth + 1)
-                }
-            } elseif ($entry.Length -gt $thresholdBytes) {
-                $relPath = $entry.FullName.Substring($rootPrefixLen).Replace('\', '/')
-                $ignoreCheck = Invoke-GitCapture -GitExe $git -GitArgs @('-C', $resolvedVault, 'check-ignore', '-q', '--', $relPath)
-                if ($ignoreCheck.ExitCode -eq 0) { continue }
-                $largeFiles.Add([PSCustomObject]@{
-                    RelPath = $relPath
-                    SizeMB  = [math]::Round(($entry.Length / 1MB), 1)
-                })
+            } catch {
+                Write-InitMessage "Could not inspect file system entry '$($entry.FullName)': $($_.Exception.Message)" -Warning
             }
         }
     } catch {
