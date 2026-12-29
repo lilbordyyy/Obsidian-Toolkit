@@ -1534,6 +1534,182 @@ exit /b 0
         Assert-True ($rBadRem.ExitCode -ne 0) 'Expected Test-VaultHealth to reject leading-hyphen -Remote'
     }
 
+    Register-Test 'ConvertToMarkdown: folder batching, -Recursive, -OutputDir, -Extensions, partial failure cleanup' {
+        $fakeBin = Join-Path $tempRoot 'batch-bin'
+        $srcDir = Join-Path $tempRoot 'batch-src'
+        $subDir = Join-Path $srcDir 'Sub'
+        $inboxDir = Join-Path $tempRoot 'batch-inbox [vault]'
+        $emptyDir = Join-Path $tempRoot 'batch-empty'
+        New-Item -ItemType Directory -Force -Path $fakeBin, $srcDir, $subDir, $emptyDir | Out-Null
+
+        # Mock markitdown.cmd: fails with partial garbage on fail.pdf, succeeds otherwise
+        $shim = @'
+@echo off
+setlocal disabledelayedexpansion
+set "IN=%~1"
+set "OUT=%~3"
+for %%F in ("%IN%") do set "NAME=%%~nxF"
+if /I "%NAME%"=="fail.pdf" (
+    echo partial garbage > "%OUT%"
+    echo simulated conversion error 1>&2
+    exit /b 3
+)
+echo Converted %NAME% > "%OUT%"
+exit /b 0
+'@
+        Write-Utf8NoBom (Join-Path $fakeBin 'markitdown.cmd') $shim
+        Write-Utf8NoBom (Join-Path $srcDir 'alpha.pdf') 'pdf'
+        Write-Utf8NoBom (Join-Path $srcDir 'beta.epub') 'epub'
+        Write-Utf8NoBom (Join-Path $srcDir 'gamma.html') '<html></html>'
+        Write-Utf8NoBom (Join-Path $srcDir 'delta.csv') 'a,b'
+        Write-Utf8NoBom (Join-Path $srcDir 'ignored.txt') 'plain text'
+        Write-Utf8NoBom (Join-Path $subDir 'alpha.pdf') 'sub pdf'
+        Write-Utf8NoBom (Join-Path $subDir 'fail.pdf') 'corrupt pdf'
+
+        $newPath = "$fakeBin;$env:PATH"
+
+        # 1. Non-recursive batch into new [brackets] OutputDir converts 4 supported files, ignores .txt and subfolder
+        $r1 = Invoke-PsScript -ScriptPath $convertScript -Arguments @('-InputPath', $srcDir, '-OutputDir', $inboxDir, '-NoPopup') -EnvOverrides @{ PATH = $newPath }
+        Assert-True ($r1.ExitCode -eq 0) "Expected exit 0 for non-recursive batch, got $($r1.ExitCode): $($r1.Output)"
+        Assert-Contains $r1.Output 'Converted 4/4 files'
+        foreach ($expected in @('alpha.md', 'beta.md', 'gamma.md', 'delta.md')) {
+            Assert-True (Test-Path -LiteralPath (Join-Path $inboxDir $expected) -PathType Leaf) "Expected $expected in OutputDir"
+        }
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $inboxDir 'ignored.md'))) 'ignored.txt should not have been converted'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $inboxDir 'alpha-1.md'))) 'Subfolder alpha.pdf should not have been converted without -Recursive'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $srcDir 'alpha.md'))) 'Output should be routed to -OutputDir, not source folder'
+
+        # 2. Recursive batch preserves existing alpha.md (creates -1.md and -2.md), cleans up fail.md, exits 1 with partial summary
+        $origAlpha = Get-Content -LiteralPath (Join-Path $inboxDir 'alpha.md') -Raw
+        $r2 = Invoke-PsScript -ScriptPath $convertScript -Arguments @('-InputPath', $srcDir, '-OutputDir', $inboxDir, '-Recursive', '-NoPopup') -EnvOverrides @{ PATH = $newPath }
+        Assert-True ($r2.ExitCode -eq 1) "Expected exit 1 on partial batch failure, got $($r2.ExitCode): $($r2.Output)"
+        Assert-Contains $r2.Output '5 succeeded, 1 failed'
+        Assert-True (Test-Path -LiteralPath (Join-Path $inboxDir 'alpha-1.md') -PathType Leaf) 'Expected collision-safe alpha-1.md'
+        Assert-True (Test-Path -LiteralPath (Join-Path $inboxDir 'alpha-2.md') -PathType Leaf) 'Expected collision-safe alpha-2.md'
+        Assert-True ((Get-Content -LiteralPath (Join-Path $inboxDir 'alpha.md') -Raw) -eq $origAlpha) 'Existing alpha.md was overwritten!'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $inboxDir 'fail.md'))) 'Partial fail.md was not cleaned up!'
+
+        # 3. Comma-separated -Extensions filters cleanly (matching Registry -File invocation)
+        $filterOut = Join-Path $tempRoot 'batch-filter-out'
+        $r3 = Invoke-PsScript -ScriptPath $convertScript -Arguments @('-InputPath', $srcDir, '-OutputDir', $filterOut, '-Extensions', '.csv,.html', '-NoPopup') -EnvOverrides @{ PATH = $newPath }
+        Assert-True ($r3.ExitCode -eq 0) "Expected exit 0 for filtered batch, got $($r3.ExitCode): $($r3.Output)"
+        Assert-Contains $r3.Output 'Converted 2/2 files'
+        Assert-True (Test-Path -LiteralPath (Join-Path $filterOut 'delta.md') -PathType Leaf) 'Expected delta.md'
+        Assert-True (Test-Path -LiteralPath (Join-Path $filterOut 'gamma.md') -PathType Leaf) 'Expected gamma.md'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $filterOut 'alpha.md'))) 'alpha.pdf should have been filtered out'
+
+        # 4. Empty folder exits 0 cleanly
+        $r4 = Invoke-PsScript -ScriptPath $convertScript -Arguments @('-InputPath', $emptyDir, '-NoPopup') -EnvOverrides @{ PATH = $newPath }
+        Assert-True ($r4.ExitCode -eq 0) "Expected exit 0 for empty folder, got $($r4.ExitCode): $($r4.Output)"
+        Assert-Contains $r4.Output 'No matching files found'
+    }
+
+    Register-Test 'ConvertToMarkdown: -Frontmatter escapes special YAML characters and routes to -OutputDir' {
+        $fakeBin = Join-Path $tempRoot 'fm-bin'
+        $srcDir = Join-Path $tempRoot 'fm-src'
+        $outDir = Join-Path $tempRoot 'fm-out [inbox]'
+        New-Item -ItemType Directory -Force -Path $fakeBin, $srcDir | Out-Null
+
+        $shim = @'
+@echo off
+echo # Heading Body > "%~3"
+exit /b 0
+'@
+        Write-Utf8NoBom (Join-Path $fakeBin 'markitdown.cmd') $shim
+        $specialName = "[[Note]] #1 & 'draft' - [final]"
+        $inFile = Join-Path $srcDir "$specialName.pdf"
+        Write-Utf8NoBom $inFile 'fake-pdf'
+
+        $r = Invoke-PsScript -ScriptPath $convertScript -Arguments @('-InputPath', $inFile, '-OutputDir', $outDir, '-Frontmatter', '-NoPopup') -EnvOverrides @{ PATH = "$fakeBin;$env:PATH" }
+        Assert-True ($r.ExitCode -eq 0) "Frontmatter conversion failed: $($r.Output)"
+
+        $outMd = Join-Path $outDir "$specialName.md"
+        Assert-True (Test-Path -LiteralPath $outMd -PathType Leaf) "Expected frontmatter output at $outMd"
+        $text = Get-Content -LiteralPath $outMd -Raw -Encoding UTF8
+        Assert-True ($text.StartsWith("---`r`n")) "Expected leading YAML fence. Actual:`n$text"
+        Assert-Contains $text "title: `"$specialName`""
+        Assert-Contains $text "source: `"$specialName.pdf`""
+        Assert-True ($text -match 'converted: \d{4}-\d{2}-\d{2}') "Expected ISO converted date in frontmatter. Actual:`n$text"
+        Assert-Contains $text "tags:`r`n  - markitdown"
+        Assert-Contains $text '# Heading Body'
+    }
+
+    Register-Test 'InstallContextMenu & UninstallContextMenu: folder menus, extra formats, -OutputDir validation, and uninstall parity' {
+        $fakeHome = Join-Path $tempRoot 'reg-home'
+        $fakeBin = Join-Path $tempRoot 'reg-bin'
+        $inboxDir = Join-Path $tempRoot 'reg-inbox'
+        New-Item -ItemType Directory -Force -Path $fakeHome, $fakeBin, $inboxDir | Out-Null
+        Write-Utf8NoBom (Join-Path $fakeBin 'markitdown.cmd') '@echo off'
+
+        $testRegBase = "HKCU:\Software\ObsidianToolsTest_" + [guid]::NewGuid().ToString('N').Substring(0, 8)
+        $testRegRoot = "$testRegBase\Classes"
+        $envMap = @{
+            PATH        = $fakeBin
+            USERPROFILE = $fakeHome
+        }
+
+        try {
+            # Reject non-HKCU RegistryRoot on install and uninstall
+            $rHklm1 = Invoke-PsScript -ScriptPath $installMenuScript -Arguments @('-RegistryRoot', 'HKLM:\Software\Classes', '-WhatIf') -EnvOverrides $envMap
+            Assert-True ($rHklm1.ExitCode -ne 0) 'install-context-menu must reject non-HKCU RegistryRoot'
+            $rHklm2 = Invoke-PsScript -ScriptPath $uninstallMenuScript -Arguments @('-RegistryRoot', 'HKLM:\Software\Classes', '-WhatIf') -EnvOverrides $envMap
+            Assert-True ($rHklm2.ExitCode -ne 0) 'uninstall-context-menu must reject non-HKCU RegistryRoot'
+
+            # Reject missing OutputDir
+            $missingOut = Join-Path $tempRoot 'does-not-exist-inbox'
+            $rBadOut = Invoke-PsScript -ScriptPath $installMenuScript -Arguments @('-OutputDir', $missingOut, '-RegistryRoot', $testRegRoot, '-WhatIf') -EnvOverrides $envMap
+            Assert-True ($rBadOut.ExitCode -ne 0) 'install-context-menu must reject missing OutputDir'
+            Assert-Contains $rBadOut.Output 'OutputDir folder not found'
+
+            # -WhatIf creates zero registry keys
+            $rWhatIf = Invoke-PsScript -ScriptPath $installMenuScript -Arguments @('-IncludeExtraFormats', '-OutputDir', $inboxDir, '-Frontmatter', '-Recursive', '-RegistryRoot', $testRegRoot, '-WhatIf') -EnvOverrides $envMap
+            Assert-True ($rWhatIf.ExitCode -eq 0) "install -WhatIf failed: $($rWhatIf.Output)"
+            Assert-True (-not (Test-Path -LiteralPath $testRegBase)) '-WhatIf unexpectedly created registry keys'
+
+            # Real install under isolated HKCU test root
+            $rInstall = Invoke-PsScript -ScriptPath $installMenuScript -Arguments @('-IncludeExtraFormats', '-OutputDir', $inboxDir, '-Frontmatter', '-Recursive', '-RegistryRoot', $testRegRoot) -EnvOverrides $envMap
+            Assert-True ($rInstall.ExitCode -eq 0) "install failed: $($rInstall.Output)"
+
+            $allExts = @('.pdf', '.docx', '.pptx', '.xlsx', '.epub', '.html', '.htm', '.csv')
+            foreach ($ext in $allExts) {
+                $cmdKey = "$testRegRoot\SystemFileAssociations\$ext\shell\MarkItDown\command"
+                Assert-True (Test-Path -LiteralPath $cmdKey) "Missing file registry key for $ext"
+                $cmdVal = (Get-ItemProperty -LiteralPath $cmdKey -Name '(Default)').'(Default)'
+                Assert-Contains $cmdVal "-OutputDir `"$inboxDir`""
+                Assert-Contains $cmdVal '-Frontmatter'
+                Assert-True ($cmdVal.EndsWith('-InputPath "%1"')) "Expected file command to end with -InputPath `"%1`": $cmdVal"
+            }
+
+            $dirKey = "$testRegRoot\Directory\shell\MarkItDownFolder\command"
+            $bgKey = "$testRegRoot\Directory\Background\shell\MarkItDownFolder\command"
+            Assert-True (Test-Path -LiteralPath $dirKey) 'Missing Directory\shell\MarkItDownFolder key'
+            Assert-True (Test-Path -LiteralPath $bgKey) 'Missing Directory\Background\shell\MarkItDownFolder key'
+
+            $dirCmd = (Get-ItemProperty -LiteralPath $dirKey -Name '(Default)').'(Default)'
+            $bgCmd = (Get-ItemProperty -LiteralPath $bgKey -Name '(Default)').'(Default)'
+            Assert-Contains $dirCmd '-Recursive'
+            Assert-Contains $dirCmd '-Frontmatter'
+            Assert-Contains $dirCmd '-Extensions ".pdf,.docx,.pptx,.xlsx,.epub,.html,.htm,.csv"'
+            Assert-True ($dirCmd.EndsWith('-InputPath "%1"')) "Expected folder command to end with -InputPath `"%1`": $dirCmd"
+            Assert-True ($bgCmd.EndsWith('-InputPath "%V"')) "Expected background command to end with -InputPath `"%V`": $bgCmd"
+
+            # Uninstall with default arguments removes ALL 8 file keys AND both folder keys
+            $rUninstall = Invoke-PsScript -ScriptPath $uninstallMenuScript -Arguments @('-RegistryRoot', $testRegRoot) -EnvOverrides $envMap
+            Assert-True ($rUninstall.ExitCode -eq 0) "uninstall failed: $($rUninstall.Output)"
+
+            foreach ($ext in $allExts) {
+                $shellKey = "$testRegRoot\SystemFileAssociations\$ext\shell\MarkItDown"
+                Assert-True (-not (Test-Path -LiteralPath $shellKey)) "Uninstall left behind key for $ext"
+            }
+            Assert-True (-not (Test-Path -LiteralPath "$testRegRoot\Directory\shell\MarkItDownFolder")) 'Uninstall left behind Directory\shell\MarkItDownFolder'
+            Assert-True (-not (Test-Path -LiteralPath "$testRegRoot\Directory\Background\shell\MarkItDownFolder")) 'Uninstall left behind Directory\Background\shell\MarkItDownFolder'
+        } finally {
+            if (Test-Path -LiteralPath $testRegBase) {
+                Remove-Item -LiteralPath $testRegBase -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+
     Register-Test 'VaultHealth: standard Markdown links, embeds, URL decoding, and backlink/attachment tracking' {
         $vault = Join-Path $tempRoot 'vault-md-links'
         $homeMd = @'
