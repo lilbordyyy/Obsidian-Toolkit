@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [string]$SyncLogPath = (Join-Path $env:LOCALAPPDATA 'ObsidianVaultGitSync\sync.log'),
+    [string]$SyncStatusPath = (Join-Path $env:LOCALAPPDATA 'ObsidianVaultGitSync\status.json'),
     [ValidateRange(1, 1000)]
     [int]$DefaultLogLines = 30
 )
@@ -315,6 +316,20 @@ function Write-StatusHeader {
             Write-Host "  - $($task.Name): $($task.State), $($task.LastResultText)"
         }
     }
+    if (Test-Path -LiteralPath $SyncStatusPath -PathType Leaf) {
+        try {
+            $syncStatus = Get-Content -LiteralPath $SyncStatusPath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+            $syncOutcome = if ($syncStatus.outcome) { $syncStatus.outcome } else { 'Unknown' }
+            $syncText = "Vault sync health: $syncOutcome"
+            if ([int]$syncStatus.consecutiveFailures -gt 0) {
+                $syncText += " ($($syncStatus.consecutiveFailures) consecutive failure(s))"
+            }
+            if ($syncStatus.lastErrorReason) { $syncText += " - $($syncStatus.lastErrorReason)" }
+            Write-Host $syncText
+        } catch {
+            Write-Host 'Vault sync health: status file is invalid' -ForegroundColor Yellow
+        }
+    }
     Write-Host "Discovered Obsidian vaults: $($Vaults.Count)"
 }
 
@@ -473,9 +488,14 @@ while ($true) {
                         throw 'Git setup is incomplete. Run option 8 or initialize the vault and remote before installing the task.'
                     }
                 }
+                $strategyRaw = Read-Host 'Sync strategy (FastForwardOnly, Rebase, ConflictCopy; press Enter for FastForwardOnly)'
+                $syncStrategy = if ($strategyRaw -and $strategyRaw.Trim()) { $strategyRaw.Trim() } else { 'FastForwardOnly' }
+                if ($syncStrategy -notin @('FastForwardOnly', 'Rebase', 'ConflictCopy')) {
+                    throw 'Sync strategy must be FastForwardOnly, Rebase, or ConflictCopy.'
+                }
                 $scriptPath = Join-Path $PSScriptRoot 'obsidian-github-sync\install-hourly-task.ps1'
                 if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { throw 'Hourly sync installer is not present next to setup.ps1.' }
-                & $scriptPath -VaultPath $vaultPath -TaskName $taskName -IntervalHours $interval -Branch $branch -Remote $remote -NoFilenames:$noFilenames
+                & $scriptPath -VaultPath $vaultPath -TaskName $taskName -IntervalHours $interval -Branch $branch -Remote $remote -NoFilenames:$noFilenames -SyncStrategy $syncStrategy
             }
         }
         '4' {
