@@ -344,6 +344,33 @@ function Get-ObsidianToolsConfig {
     }
 }
 
+function ConvertTo-NativeArgument {
+    param([string]$Value)
+    if ($null -eq $Value -or $Value.Length -eq 0) { return '""' }
+    if ($Value.IndexOfAny([char[]]@(' ', "`t", '"')) -lt 0) { return $Value }
+    $builder = New-Object System.Text.StringBuilder
+    [void]$builder.Append('"')
+    $slashes = 0
+    foreach ($character in $Value.ToCharArray()) {
+        if ($character -eq '\') {
+            $slashes++
+        } elseif ($character -eq '"') {
+            [void]$builder.Append('\', ($slashes * 2) + 1)
+            [void]$builder.Append('"')
+            $slashes = 0
+        } else {
+            if ($slashes -gt 0) {
+                [void]$builder.Append('\', $slashes)
+                $slashes = 0
+            }
+            [void]$builder.Append($character)
+        }
+    }
+    if ($slashes -gt 0) { [void]$builder.Append('\', $slashes * 2) }
+    [void]$builder.Append('"')
+    return $builder.ToString()
+}
+
 function Save-ObsidianToolsConfig {
     [CmdletBinding()]
     param(
@@ -359,7 +386,11 @@ function Save-ObsidianToolsConfig {
     try {
         $jsonText = ConvertTo-Json -InputObject $Config -Depth 8
         [System.IO.File]::WriteAllText($temporaryPath, $jsonText, (New-Object System.Text.UTF8Encoding($false)))
-        Move-Item -LiteralPath $temporaryPath -Destination $resolvedPath -Force
+        if (Test-Path -LiteralPath $resolvedPath -PathType Leaf) {
+            [System.IO.File]::Replace($temporaryPath, $resolvedPath, [NullString]::Value)
+        } else {
+            Move-Item -LiteralPath $temporaryPath -Destination $resolvedPath -Force
+        }
     } finally {
         if (Test-Path -LiteralPath $temporaryPath -PathType Leaf) {
             Remove-Item -LiteralPath $temporaryPath -Force
@@ -521,6 +552,7 @@ function Show-DesktopNotification {
 Export-ModuleMember -Function @(
     'Format-NormalizedPath',
     'Get-NormalizedLocalPath',
+    'ConvertTo-NativeArgument',
     'Find-Git',
     'Find-MarkItDown',
     'Invoke-GitCapture',

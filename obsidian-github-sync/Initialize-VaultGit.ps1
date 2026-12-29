@@ -11,6 +11,7 @@ param(
     [switch]$OverwriteGitignore,
     [switch]$SkipInitialSync,
     [switch]$NonInteractive,
+    [switch]$NoPopup,
     [ValidateRange(0, 1048576)]
     [int]$LargeFileWarnMB = 50,
     [string]$LogPath = (Join-Path $env:LOCALAPPDATA 'ObsidianVaultGitSync\sync.log')
@@ -272,12 +273,14 @@ if ($largeFileCandidates.Count -gt 0) {
     try {
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = $git
-        $psi.Arguments = "-C `"$resolvedVault`" check-ignore --stdin -z"
+        $psi.Arguments = (@('-C', $resolvedVault, 'check-ignore', '--stdin', '-z') | ForEach-Object { ConvertTo-NativeArgument $_ }) -join ' '
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
         $psi.RedirectStandardInput = $true
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
+        $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+        $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
         $checkIgnoreProc = [System.Diagnostics.Process]::Start($psi)
         $errTask = $checkIgnoreProc.StandardError.ReadToEndAsync()
         $outTask = $checkIgnoreProc.StandardOutput.ReadToEndAsync()
@@ -331,6 +334,7 @@ if ($SkipInitialSync) {
             LogPath   = $LogPath
         }
         if ($NoFilenames) { $syncArguments.NoFilenames = $true }
+        if ($NoPopup -or $NonInteractive) { $syncArguments.NoPopup = $true }
         & $syncScript @syncArguments
         $env:GIT_TERMINAL_PROMPT = '0'
         $env:GCM_INTERACTIVE = 'never'

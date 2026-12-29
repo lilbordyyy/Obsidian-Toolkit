@@ -13,6 +13,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSScriptRoot '..\lib\ObsidianTools.Common.psm1') -Force
 $invCulture = [System.Globalization.CultureInfo]::InvariantCulture
 
 if (-not $CleanAttachments -and -not $FixFrontmatter -and -not $FixLinks) {
@@ -21,17 +22,11 @@ if (-not $CleanAttachments -and -not $FixFrontmatter -and -not $FixLinks) {
     $FixLinks = $true
 }
 
-$cleanVault = $VaultPath.Trim().Trim('"', "'")
-if ($cleanVault -match '^[A-Za-z]:[/\\]*$') {
-    $cleanVault = $cleanVault.Substring(0, 2) + '\'
-} else {
-    $cleanVault = $cleanVault.TrimEnd('\', '/')
-}
+$cleanVault = Format-NormalizedPath -RawPath $VaultPath
 if (-not (Test-Path -LiteralPath $cleanVault -PathType Container)) {
     throw "Vault path not found: $cleanVault"
 }
-$vaultRoot = (Resolve-Path -LiteralPath $cleanVault).ProviderPath
-if ($vaultRoot -notmatch '^[A-Za-z]:\\$') { $vaultRoot = $vaultRoot.TrimEnd('\', '/') }
+$vaultRoot = Get-NormalizedLocalPath -Path (Resolve-Path -LiteralPath $cleanVault).ProviderPath
 $rootPrefix = if ($vaultRoot.EndsWith('\')) { $vaultRoot } else { $vaultRoot + '\' }
 
 if ([string]::IsNullOrWhiteSpace($BackupDir)) {
@@ -57,31 +52,35 @@ $healthArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $healthScri
 if (-not $CleanAttachments) { $healthArgs += '-SkipAttachments' }
 if (-not $FixFrontmatter) { $healthArgs += '-SkipFrontmatter' }
 if (-not $FixLinks) { $healthArgs += '-SkipLinks' }
-$healthOutput = $null
+$healthPsi = New-Object System.Diagnostics.ProcessStartInfo
+$healthPsi.FileName = $enginePath
+$healthPsi.Arguments = ($healthArgs | ForEach-Object { ConvertTo-NativeArgument $_ }) -join ' '
+$healthPsi.UseShellExecute = $false
+$healthPsi.CreateNoWindow = $true
+$healthPsi.RedirectStandardOutput = $true
+$healthPsi.RedirectStandardError = $true
+$healthPsi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+$healthPsi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+$healthProc = $null
+$healthText = ''
 $healthExitCode = 0
-$prevErrPref = $ErrorActionPreference
-$ErrorActionPreference = 'Continue'
 try {
-    $healthOutput = & $enginePath @healthArgs 2>&1
-    $healthExitCode = $LASTEXITCODE
+    $healthProc = [System.Diagnostics.Process]::Start($healthPsi)
+    $healthErrTask = $healthProc.StandardError.ReadToEndAsync()
+    $healthText = $healthProc.StandardOutput.ReadToEnd()
+    $healthProc.WaitForExit()
+    [void]$healthErrTask.Result
+    $healthExitCode = $healthProc.ExitCode
 } finally {
-    $ErrorActionPreference = $prevErrPref
+    if ($null -ne $healthProc) { $healthProc.Dispose() }
 }
-$healthText = ($healthOutput | ForEach-Object { [string]$_ }) -join [Environment]::NewLine
-if ($healthExitCode -gt 1 -or [string]::IsNullOrWhiteSpace($healthText)) {
+if ($healthExitCode -lt 0 -or $healthExitCode -gt 1 -or [string]::IsNullOrWhiteSpace($healthText)) {
     throw "Test-VaultHealth.ps1 did not return valid JSON (exit code $healthExitCode)."
 }
 try {
-    $health = $healthText | ConvertFrom-Json -ErrorAction Stop
+    $health = ConvertFrom-JsonCompat -JsonText $healthText
 } catch {
-    try {
-        Add-Type -AssemblyName System.Web.Extensions -ErrorAction Stop
-        $jsSerializer = New-Object System.Web.Script.Serialization.JavaScriptSerializer
-        $jsSerializer.MaxJsonLength = [int]::MaxValue
-        $health = $jsSerializer.DeserializeObject($healthText)
-    } catch {
-        throw "Test-VaultHealth.ps1 returned invalid JSON: $($_.Exception.Message) | Raw prefix: $($healthText.Substring(0, [Math]::Min(240, $healthText.Length)))"
-    }
+    throw "Test-VaultHealth.ps1 returned invalid JSON: $($_.Exception.Message) | Raw prefix: $($healthText.Substring(0, [Math]::Min(240, $healthText.Length)))"
 }
 if ($null -eq $health.checks) {
     throw 'Test-VaultHealth.ps1 JSON did not contain checks.'
@@ -278,8 +277,11 @@ $allRelPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([System.
 $allFileNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 $allRelSuffixes = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 if ($FixLinks) {
+    $depthStack = New-Object 'System.Collections.Generic.Stack[int]'
+    $depthStack.Push(0)
     while ($fileStack.Count -gt 0) {
         $directory = $fileStack.Pop()
+        $curDepth = $depthStack.Pop()
         foreach ($file in $directory.EnumerateFiles()) {
             if (($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
             $rel = Get-RelativePath $file.FullName
@@ -304,10 +306,12 @@ if ($FixLinks) {
                 $baseList.Add($rel)
             }
         }
+        if ($curDepth -ge 64) { continue }
         foreach ($child in $directory.EnumerateDirectories()) {
-            if ($child.Name -ieq '.git' -or $child.Name -ieq '.trash') { continue }
+            if ($child.Name -ieq '.git' -or $child.Name -ieq '.trash' -or $child.Name -ieq '.obsidian') { continue }
             if (($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
             $fileStack.Push($child)
+            $depthStack.Push($curDepth + 1)
         }
     }
 }

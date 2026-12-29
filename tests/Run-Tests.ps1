@@ -2563,13 +2563,13 @@ Write-Output "MOCK_RECURSIVE=$($Recursive.IsPresent)"
         Assert-True ((Format-NormalizedPath -RawPath 'D:/') -ceq 'D:\') 'Format-NormalizedPath did not preserve the D:\ drive root.'
         Assert-True ((Get-NormalizedLocalPath -Path 'D:\') -ceq 'D:\') 'Get-NormalizedLocalPath did not preserve the D:\ drive root.'
         $helperNames = @(
-            'Format-NormalizedPath', 'Get-NormalizedLocalPath', 'Find-Git', 'Find-MarkItDown',
+            'Format-NormalizedPath', 'Get-NormalizedLocalPath', 'ConvertTo-NativeArgument', 'Find-Git', 'Find-MarkItDown',
             'Invoke-GitCapture', 'Invoke-GitCaptureWithUtf8OutputEncoding', 'Assert-GitRefName',
             'Assert-TaskName', 'Test-JsonText', 'ConvertFrom-JsonCompat', 'Get-VaultDisplayName',
             'Get-DiscoveredVaults', 'Resolve-VaultPath', 'Get-RootScheduledTask',
             'Get-InstalledSyncTasks', 'Remove-RootScheduledTask', 'Show-DesktopNotification'
         )
-        $toolScripts = @($setupScript, $vaultCheckScript, $syncScript, $installTaskScript, $uninstallTaskScript, $initializeVaultGitScript, $convertScript, $installMenuScript, $uninstallMenuScript, $cliScript)
+        $toolScripts = @($setupScript, $vaultCheckScript, $repairScript, $syncScript, $installTaskScript, $uninstallTaskScript, $initializeVaultGitScript, $convertScript, $installMenuScript, $uninstallMenuScript, $cliScript)
         foreach ($scriptPath in $toolScripts) {
             $source = Get-Content -LiteralPath $scriptPath -Raw -Encoding UTF8
             Assert-Contains $source 'ObsidianTools.Common.psm1' "$scriptPath does not import the shared module."
@@ -2577,6 +2577,210 @@ Write-Output "MOCK_RECURSIVE=$($Recursive.IsPresent)"
                 Assert-True ($source -notmatch "(?m)^function\s+$([regex]::Escape($helperName))\b") "$scriptPath duplicates shared helper $helperName."
             }
         }
+    }
+
+    if ($hasGit) {
+        Register-Test 'GitSync audit: BOM-free stdin, fail-closed blob check, status vault isolation' {
+            # 1. Verify status.json does not inherit consecutiveFailures from a different vaultPath
+            $remote = Join-Path $tempRoot 'audit-iso-remote.git'
+            $vaultA = Join-Path $tempRoot 'audit-iso-vaultA'
+            $statusFile = Join-Path $tempRoot 'audit-iso-status.json'
+            $logFile = Join-Path $tempRoot 'audit-iso.log'
+            New-Item -ItemType Directory -Force -Path $vaultA | Out-Null
+            & git init --bare $remote 2>&1 | Out-Null
+            & git -C $vaultA init -b main 2>&1 | Out-Null
+            & git -C $vaultA config user.name 'Test' 2>&1 | Out-Null
+            & git -C $vaultA config user.email 'test@example.com' 2>&1 | Out-Null
+            & git -C $vaultA remote add origin $remote 2>&1 | Out-Null
+            Write-Utf8NoBom (Join-Path $vaultA '.gitignore') ".trash/`n"
+            Write-Utf8NoBom (Join-Path $vaultA 'a.md') 'hello'
+            $otherStatus = '{"timestamp":"2026-12-29T00:00:00Z","vaultPath":"C:\\OtherVault","outcome":"Failed","consecutiveFailures":5,"lastErrorReason":"Other failure","lastSuccessTimestamp":null}'
+            Write-Utf8NoBom $statusFile $otherStatus
+            $syncRes = Invoke-PsScript -ScriptPath $syncScript -Arguments @('-VaultPath', $vaultA, '-LogPath', $logFile, '-StatusPath', $statusFile, '-NoPopup')
+            Assert-True ($syncRes.ExitCode -eq 0) "Expected sync success for isolated vault: $($syncRes.Output)"
+            $savedStatus = Get-Content -LiteralPath $statusFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            Assert-True ([int]$savedStatus.consecutiveFailures -eq 0) "Expected consecutiveFailures 0, got $($savedStatus.consecutiveFailures)."
+
+            # 2. Verify secret is blocked even when sync runs with a UTF-8 BOM Console.InputEncoding
+            $bomSecret = ('sk-' + 'proj-' + ('A' * 28))
+            Write-Utf8NoBom (Join-Path $vaultA 'secret.md') "key=$bomSecret"
+            $bomRunner = Join-Path $tempRoot 'run-sync-bom.ps1'
+            $bomCode = "[Console]::InputEncoding = New-Object System.Text.UTF8Encoding(`$true)`r`n& '$($syncScript.Replace("'", "''"))' -VaultPath '$($vaultA.Replace("'", "''"))' -LogPath '$($logFile.Replace("'", "''"))' -StatusPath '$($statusFile.Replace("'", "''"))' -NoPopup"
+            Write-Utf8NoBom $bomRunner $bomCode
+            $bomRes = Invoke-PsScript -ScriptPath $bomRunner
+            Assert-True ($bomRes.ExitCode -ne 0) 'Expected safety gate to block staged secret with UTF-8 BOM input encoding.'
+            Assert-Contains $bomRes.Output 'sk API key'
+            Assert-True ($bomRes.Output.IndexOf($bomSecret, [System.StringComparison]::Ordinal) -lt 0) 'Secret value leaked to output.'
+            $stagedAfter = (& git -C $vaultA diff --cached --name-only 2>&1 | Out-String).Trim()
+            Assert-True (-not $stagedAfter) "Expected index unstaged after block, got: $stagedAfter"
+
+            # 3. Verify Assert-StagedSafety fails closed on invalid/missing blob header in source
+            $syncSrc = Get-Content -LiteralPath $syncScript -Raw -Encoding UTF8
+            Assert-Contains $syncSrc 'StandardInput.BaseStream' 'Assert-StagedSafety must write OIDs directly via StandardInput.BaseStream to avoid UTF-8 BOM.'
+            Assert-Contains $syncSrc '$checkInStream.Write(' 'Assert-StagedSafety must write batch-check OIDs via BaseStream.Write.'
+            Assert-Contains $syncSrc '$batchInStream.Write(' 'Assert-StagedSafety must write batch OIDs via BaseStream.Write.'
+            Assert-Contains $syncSrc 'Safety gate failed closed for staged object' 'Assert-StagedSafety must fail closed on non-blob/missing header.'
+        }
+
+        Register-Test 'GitSync audit: ConflictCopy preserves ALL conflicts across 2+ local commits and non-ASCII names' {
+            $remote = Join-Path $tempRoot 'audit-cc-remote.git'
+            $cloneA = Join-Path $tempRoot 'audit-cc-a'
+            $cloneB = Join-Path $tempRoot 'audit-cc-b'
+            $logFile = Join-Path $tempRoot 'audit-cc.log'
+            $statusFile = Join-Path $tempRoot 'audit-cc-status.json'
+            $nonAsciiName = ('caf' + [string][char]0x00E9 + '.md')
+
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                & git init --bare -b main $remote 2>&1 | Out-Null
+                & git clone $remote $cloneA 2>&1 | Out-Null
+                & git -C $cloneA checkout -b main 2>&1 | Out-Null
+                & git -C $cloneA config user.name 'Test' 2>&1 | Out-Null
+                & git -C $cloneA config user.email 'test@example.com' 2>&1 | Out-Null
+                Write-Utf8NoBom (Join-Path $cloneA '.gitignore') ".trash/`n"
+                Write-Utf8NoBom (Join-Path $cloneA 'One.md') 'base one'
+                Write-Utf8NoBom (Join-Path $cloneA $nonAsciiName) 'base nonascii'
+                & git -C $cloneA add -A 2>&1 | Out-Null
+                & git -C $cloneA commit -m 'base' 2>&1 | Out-Null
+                & git -C $cloneA push -u origin main 2>&1 | Out-Null
+
+                & git clone -b main $remote $cloneB 2>&1 | Out-Null
+                & git -C $cloneB config user.name 'Test' 2>&1 | Out-Null
+                & git -C $cloneB config user.email 'test@example.com' 2>&1 | Out-Null
+                Write-Utf8NoBom (Join-Path $cloneB 'One.md') 'remote one'
+                Write-Utf8NoBom (Join-Path $cloneB $nonAsciiName) 'remote nonascii'
+                & git -C $cloneB add -A 2>&1 | Out-Null
+                & git -C $cloneB commit -m 'remote edit' 2>&1 | Out-Null
+                & git -C $cloneB push origin main 2>&1 | Out-Null
+                Assert-True ($LASTEXITCODE -eq 0) 'cloneB push origin main failed.'
+
+                # 2 diverged local commits touching separate conflicting files
+                Write-Utf8NoBom (Join-Path $cloneA 'One.md') 'local one'
+                & git -C $cloneA add -A 2>&1 | Out-Null
+                & git -C $cloneA commit -m 'local edit 1' 2>&1 | Out-Null
+                Write-Utf8NoBom (Join-Path $cloneA $nonAsciiName) 'local nonascii'
+                & git -C $cloneA add -A 2>&1 | Out-Null
+                & git -C $cloneA commit -m 'local edit 2' 2>&1 | Out-Null
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
+
+            $res = Invoke-PsScript -ScriptPath $syncScript -Arguments @('-VaultPath', $cloneA, '-SyncStrategy', 'ConflictCopy', '-LogPath', $logFile, '-StatusPath', $statusFile, '-NoPopup')
+            Assert-True ($res.ExitCode -eq 0) "ConflictCopy sync failed: $($res.Output)"
+            Assert-True ((Get-Content -LiteralPath (Join-Path $cloneA 'One.md') -Raw -Encoding UTF8).Trim() -eq 'remote one') 'Expected remote One.md preserved.'
+            Assert-True ((Get-Content -LiteralPath (Join-Path $cloneA $nonAsciiName) -Raw -Encoding UTF8).Trim() -eq 'remote nonascii') 'Expected remote non-ASCII note preserved.'
+            $oneCopies = @(Get-ChildItem -LiteralPath $cloneA -Filter 'One (sync-conflict *).md')
+            $naStem = ('caf' + [string][char]0x00E9)
+            $naCopies = @(Get-ChildItem -LiteralPath $cloneA -Filter "$naStem (sync-conflict *).md")
+            Assert-True ($oneCopies.Count -eq 1) "Expected 1 conflict copy for One.md, got $($oneCopies.Count)."
+            Assert-True ($naCopies.Count -eq 1) "Expected 1 conflict copy for non-ASCII note, got $($naCopies.Count)."
+            Assert-Contains (Get-Content -LiteralPath $oneCopies[0].FullName -Raw -Encoding UTF8) 'local one'
+            Assert-Contains (Get-Content -LiteralPath $naCopies[0].FullName -Raw -Encoding UTF8) 'local nonascii'
+        }
+
+        Register-Test 'Initialize-VaultGit audit: check-ignore non-ASCII, trailing backslash, and -NoPopup forward' {
+            $vault = Join-Path $tempRoot 'audit-init-vault'
+            $logFile = Join-Path $tempRoot 'audit-init.log'
+            $nonAsciiBig = ('big-' + [string][char]0x00E9 + '.bin')
+            New-Item -ItemType Directory -Force -Path $vault | Out-Null
+            Write-Utf8NoBom (Join-Path $vault '.gitignore') "$nonAsciiBig`n"
+            $payload = New-Object byte[] 1200000
+            [System.IO.File]::WriteAllBytes((Join-Path $vault $nonAsciiBig), $payload)
+            $res = Invoke-PsScript -ScriptPath $initializeVaultGitScript -Arguments @('-VaultPath', "$vault\", '-UserName', 'Test', '-UserEmail', 'test@example.com', '-SkipInitialSync', '-NonInteractive', '-LargeFileWarnMB', '1', '-LogPath', $logFile)
+            Assert-True ($res.ExitCode -eq 0) "Initialize-VaultGit failed: $($res.Output)"
+            Assert-True ($res.Output.IndexOf('Large vault file', [System.StringComparison]::Ordinal) -lt 0) "Ignored non-ASCII large file should not warn: $($res.Output)"
+            $initSrc = Get-Content -LiteralPath $initializeVaultGitScript -Raw -Encoding UTF8
+            Assert-Contains $initSrc 'if ($NoPopup -or $NonInteractive) { $syncArguments.NoPopup = $true }'
+        }
+    }
+
+    Register-Test 'CLI shim audit: preserves REG_EXPAND_SZ, unexpanded %VAR%, escapes %, and WhatIf' {
+        $regKey = "HKCU:\Software\ObsidianToolsTestAudit_$([guid]::NewGuid().ToString('N'))"
+        $subKey = $regKey.Substring(6)
+        $binDir = Join-Path $tempRoot 'audit-shim-bin'
+        $origPath = '%USERPROFILE%\bin;C:\Tools'
+        $rk = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($subKey, $true)
+        try {
+            $rk.SetValue('Path', $origPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+            $rk.Dispose()
+            $rk = $null
+
+            $whatIfRes = Invoke-PsScript -ScriptPath $cliScript -Arguments @('install-shim', '-BinDir', $binDir, '-RegistryPath', $regKey, '-WhatIf')
+            Assert-True ($whatIfRes.ExitCode -eq 0) "install-shim -WhatIf failed: $($whatIfRes.Output)"
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $binDir 'otw.cmd'))) 'WhatIf should not create otw.cmd.'
+            Assert-True ($whatIfRes.Output.IndexOf('otw shim: ', [System.StringComparison]::Ordinal) -lt 0) 'WhatIf should not emit written confirmation.'
+
+            $installRes = Invoke-PsScript -ScriptPath $cliScript -Arguments @('install-shim', '-BinDir', $binDir, '-RegistryPath', $regKey)
+            Assert-True ($installRes.ExitCode -eq 0) "install-shim failed: $($installRes.Output)"
+            $rk = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($subKey, $false)
+            Assert-True ($rk.GetValueKind('Path') -eq [Microsoft.Win32.RegistryValueKind]::ExpandString) 'Expected REG_EXPAND_SZ preserved after install-shim.'
+            $afterInstall = [string]$rk.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            Assert-Contains $afterInstall '%USERPROFILE%\bin' 'Expected unexpanded %USERPROFILE% preserved after install-shim.'
+            $rk.Dispose()
+            $rk = $null
+
+            $uninstallRes = Invoke-PsScript -ScriptPath $cliScript -Arguments @('uninstall-shim', '-BinDir', $binDir, '-RegistryPath', $regKey)
+            Assert-True ($uninstallRes.ExitCode -eq 0) "uninstall-shim failed: $($uninstallRes.Output)"
+            $rk = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($subKey, $false)
+            Assert-True ($rk.GetValueKind('Path') -eq [Microsoft.Win32.RegistryValueKind]::ExpandString) 'Expected REG_EXPAND_SZ preserved after uninstall-shim.'
+            $afterUninstall = [string]$rk.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            Assert-True ($afterUninstall -eq $origPath) "Expected exact original PATH '$origPath', got '$afterUninstall'."
+            $rk.Dispose()
+            $rk = $null
+        } finally {
+            if ($null -ne $rk) { $rk.Dispose() }
+            try { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($subKey, $false) } catch {}
+        }
+        $cliSrc = Get-Content -LiteralPath $cliScript -Raw -Encoding UTF8
+        Assert-Contains $cliSrc ".Replace('%', '%%')" 'Expected percent escaping in otw.cmd shim.'
+    }
+
+    Register-Test 'CLI audit: config set bounds/ref validation and flag forwarding' {
+        $cfg = Join-Path $tempRoot 'audit-cli-config.json'
+        $badTimeout = Invoke-PsScript -ScriptPath $cliScript -Arguments @('config', 'set', 'timeoutSeconds', '5000', '-ConfigPath', $cfg)
+        Assert-True ($badTimeout.ExitCode -ne 0) 'Expected timeoutSeconds 5000 rejected.'
+        $badSize = Invoke-PsScript -ScriptPath $cliScript -Arguments @('config', 'set', 'maxFileSizeMB', '2000000', '-ConfigPath', $cfg)
+        Assert-True ($badSize.ExitCode -ne 0) 'Expected maxFileSizeMB 2000000 rejected.'
+        $badBranch = Invoke-PsScript -ScriptPath $cliScript -Arguments @('config', 'set', 'branch', '-bad', '-ConfigPath', $cfg)
+        Assert-True ($badBranch.ExitCode -ne 0) 'Expected invalid branch -bad rejected.'
+        $cliSrc = Get-Content -LiteralPath $cliScript -Raw -Encoding UTF8
+        Assert-Contains $cliSrc 'if ($NoPopup) { $arguments.NoPopup = $true }'
+        Assert-Contains $cliSrc "if (`$PSBoundParameters.ContainsKey('LogPath')) { `$arguments.LogPath = `$LogPath }"
+    }
+
+    Register-Test 'Repair-VaultHealth audit: skips .obsidian in FixLinks and isolates stderr' {
+        $vault = Join-Path $tempRoot 'audit-repair-vault'
+        $backupDir = Join-Path $tempRoot 'audit-repair-backups'
+        New-Item -ItemType Directory -Force -Path (Join-Path $vault '.obsidian\plugins\demo') | Out-Null
+        Write-Utf8NoBom (Join-Path $vault '.obsidian\plugins\demo\README.md') 'Plugin readme.'
+        Write-Utf8NoBom (Join-Path $vault 'Home.md') "See [[Old/README]].`r`n"
+        $res = Invoke-PsScript -ScriptPath $repairScript -Arguments @('-VaultPath', $vault, '-FixLinks', '-BackupDir', $backupDir, '-OutputFormat', 'Json')
+        Assert-True ($res.ExitCode -eq 0) "Repair-VaultHealth failed: $($res.Output)"
+        $parsed = $res.Output | ConvertFrom-Json
+        Assert-True ($parsed.plannedChanges -eq 0) "FixLinks should not resolve against .obsidian plugin README.md, got $($parsed.plannedChanges)."
+        $repairSrc = Get-Content -LiteralPath $repairScript -Raw -Encoding UTF8
+        Assert-Contains $repairSrc 'StandardOutputEncoding = [System.Text.Encoding]::UTF8'
+        Assert-Contains $repairSrc 'StandardErrorEncoding = [System.Text.Encoding]::UTF8'
+    }
+
+    Register-Test 'Setup audit: Option 5 overwrite prompt handles existing Vault Health Report.md' {
+        $appData = Join-Path $tempRoot 'audit-setup-opt5-appdata'
+        $vault = Join-Path $tempRoot 'audit-setup-opt5-vault'
+        New-Item -ItemType Directory -Force -Path (Join-Path $appData 'Obsidian') | Out-Null
+        New-Item -ItemType Directory -Force -Path $vault | Out-Null
+        $reportPath = Join-Path $vault 'Vault Health Report.md'
+        Write-Utf8NoBom $reportPath 'OLD REPORT'
+        $escapedVault = $vault.Replace('\', '\\')
+        Write-Utf8NoBom (Join-Path $appData 'Obsidian\obsidian.json') "{`"vaults`":{`"v1`":{`"path`":`"$escapedVault`",`"open`":true,`"ts`":100}}}"
+
+        $skipOverwrite = Invoke-PsScript -ScriptPath $setupScript -EnvOverrides @{ APPDATA = $appData } -StdinText "5`n1`ny`nn`nn`n0"
+        Assert-True ($skipOverwrite.ExitCode -eq 0) "Setup Option 5 skip overwrite failed: $($skipOverwrite.Output)"
+        Assert-Contains (Get-Content -LiteralPath $reportPath -Raw -Encoding UTF8) 'OLD REPORT'
+
+        $doOverwrite = Invoke-PsScript -ScriptPath $setupScript -EnvOverrides @{ APPDATA = $appData } -StdinText "5`n1`ny`ny`nn`n0"
+        Assert-True ($doOverwrite.ExitCode -eq 0) "Setup Option 5 overwrite failed: $($doOverwrite.Output)"
+        Assert-Contains (Get-Content -LiteralPath $reportPath -Raw -Encoding UTF8) '# Vault Health Report'
     }
 
     Register-Test 'All .ps1, .psm1, and .cmd files are pure ASCII and .cmd files use CRLF' {
