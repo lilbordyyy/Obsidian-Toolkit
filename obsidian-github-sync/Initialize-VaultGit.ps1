@@ -222,7 +222,7 @@ if (-not [string]::IsNullOrWhiteSpace($RemoteUrl)) {
 
 $thresholdBytes = [int64]$LargeFileWarnMB * 1MB
 $rootPrefixLen = if ($resolvedVault.EndsWith('\')) { $resolvedVault.Length } else { $resolvedVault.Length + 1 }
-$largeFiles = New-Object 'System.Collections.Generic.List[object]'
+$largeFileCandidates = New-Object 'System.Collections.Generic.List[object]'
 $directories = New-Object 'System.Collections.Generic.Stack[System.IO.DirectoryInfo]'
 $depths = New-Object 'System.Collections.Generic.Stack[int]'
 $directories.Push((New-Object System.IO.DirectoryInfo($resolvedVault)))
@@ -251,9 +251,7 @@ while ($directories.Count -gt 0) {
                     }
                     if ($entry.Length -gt $thresholdBytes) {
                         $relPath = $entry.FullName.Substring($rootPrefixLen).Replace('\', '/')
-                        $ignoreCheck = Invoke-GitCaptureWithUtf8OutputEncoding -GitExe $git -GitArgs @('-C', $resolvedVault, 'check-ignore', '-q', '--', $relPath)
-                        if ($ignoreCheck.ExitCode -eq 0) { continue }
-                        $largeFiles.Add([PSCustomObject]@{
+                        $largeFileCandidates.Add([PSCustomObject]@{
                             RelPath = $relPath
                             SizeMB  = [math]::Round(($entry.Length / 1MB), 1)
                         })
@@ -265,6 +263,43 @@ while ($directories.Count -gt 0) {
         }
     } catch {
         Write-InitMessage "Could not inspect directory '$($directory.FullName)': $($_.Exception.Message)" -Warning
+    }
+}
+$largeFiles = New-Object 'System.Collections.Generic.List[object]'
+if ($largeFileCandidates.Count -gt 0) {
+    $ignoredSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $checkIgnoreProc = $null
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $git
+        $psi.Arguments = "-C `"$resolvedVault`" check-ignore --stdin -z"
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardInput = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $checkIgnoreProc = [System.Diagnostics.Process]::Start($psi)
+        $errTask = $checkIgnoreProc.StandardError.ReadToEndAsync()
+        $outTask = $checkIgnoreProc.StandardOutput.ReadToEndAsync()
+        $payload = (($largeFileCandidates | ForEach-Object { $_.RelPath }) -join [char]0) + [char]0
+        $payloadBytes = [System.Text.Encoding]::UTF8.GetBytes($payload)
+        $checkIgnoreProc.StandardInput.BaseStream.Write($payloadBytes, 0, $payloadBytes.Length)
+        $checkIgnoreProc.StandardInput.Close()
+        $outText = $outTask.Result
+        $checkIgnoreProc.WaitForExit()
+        [void]$errTask.Result
+        if ($checkIgnoreProc.ExitCode -eq 0 -and $outText) {
+            foreach ($ignoredPath in $outText.Split([char]0)) {
+                if ($ignoredPath) { [void]$ignoredSet.Add($ignoredPath.Replace('\', '/')) }
+            }
+        }
+    } finally {
+        if ($null -ne $checkIgnoreProc) { $checkIgnoreProc.Dispose() }
+    }
+    foreach ($candidate in $largeFileCandidates) {
+        if (-not $ignoredSet.Contains($candidate.RelPath)) {
+            $largeFiles.Add($candidate)
+        }
     }
 }
 foreach ($largeFile in $largeFiles) {

@@ -108,32 +108,6 @@ function ConvertTo-NativeArgument {
     return $builder.ToString()
 }
 
-function Get-GitBlobBytes {
-    param([string]$GitExe, [string]$Vault, [string]$ObjectId)
-    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
-    $startInfo.FileName = $GitExe
-    $startInfo.Arguments = (@('-C', $Vault, 'cat-file', 'blob', $ObjectId) | ForEach-Object { ConvertTo-NativeArgument $_ }) -join ' '
-    $startInfo.UseShellExecute = $false
-    $startInfo.CreateNoWindow = $true
-    $startInfo.RedirectStandardOutput = $true
-    $startInfo.RedirectStandardError = $true
-    $process = $null
-    $stream = New-Object System.IO.MemoryStream
-    try {
-        $process = [System.Diagnostics.Process]::Start($startInfo)
-        $errorTask = $process.StandardError.ReadToEndAsync()
-        $process.StandardOutput.BaseStream.CopyTo($stream)
-        $process.WaitForExit()
-        if ($process.ExitCode -ne 0) {
-            throw "Could not read staged Git object: $($errorTask.Result.Trim())"
-        }
-        return $stream.ToArray()
-    } finally {
-        if ($null -ne $process) { $process.Dispose() }
-        $stream.Dispose()
-    }
-}
-
 function Read-PreviousStatus {
     if (-not (Test-Path -LiteralPath $StatusPath -PathType Leaf)) { return }
     try {
@@ -232,13 +206,113 @@ function Get-StagedPaths {
     return @($result.Output | Where-Object { $null -ne $_ -and $_.ToString().Length -gt 0 } | ForEach-Object { $_.ToString() })
 }
 
-function Test-SyncIgnore {
-    param([string]$RelativePath, [string[]]$Patterns)
+function Read-AsciiLineFromStream {
+    param([Parameter(Mandatory = $true)][System.IO.Stream]$Stream)
+    $buf = New-Object 'System.Collections.Generic.List[byte]' 64
+    while ($true) {
+        $b = $Stream.ReadByte()
+        if ($b -lt 0) {
+            if ($buf.Count -eq 0) { return $null }
+            break
+        }
+        if ($b -eq 10) { break }
+        if ($b -ne 13) { $buf.Add([byte]$b) }
+    }
+    return [System.Text.Encoding]::ASCII.GetString($buf.ToArray())
+}
+
+function Read-ExactBytesFromStream {
+    param(
+        [Parameter(Mandatory = $true)][System.IO.Stream]$Stream,
+        [Parameter(Mandatory = $true)][int]$Count
+    )
+    $buffer = New-Object byte[] $Count
+    $offset = 0
+    while ($offset -lt $Count) {
+        $read = $Stream.Read($buffer, $offset, $Count - $offset)
+        if ($read -le 0) {
+            throw 'Unexpected end of stream while reading staged Git object.'
+        }
+        $offset += $read
+    }
+    return ,$buffer
+}
+
+function Get-StagedDiffEntries {
+    param([string]$GitExe, [string]$Vault)
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $GitExe
+    $startInfo.Arguments = (@('-C', $Vault, '-c', 'core.quotepath=false', 'diff', '--cached', '--raw', '--no-renames', '-z') | ForEach-Object { ConvertTo-NativeArgument $_ }) -join ' '
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $process = $null
+    $stream = New-Object System.IO.MemoryStream
+    try {
+        $process = [System.Diagnostics.Process]::Start($startInfo)
+        $errorTask = $process.StandardError.ReadToEndAsync()
+        $process.StandardOutput.BaseStream.CopyTo($stream)
+        $process.WaitForExit()
+        if ($process.ExitCode -ne 0) {
+            throw "Could not list staged files for safety checks: $($errorTask.Result.Trim())"
+        }
+        $rawBytes = $stream.ToArray()
+    } finally {
+        if ($null -ne $process) { $process.Dispose() }
+        $stream.Dispose()
+    }
+    $entries = New-Object 'System.Collections.Generic.List[object]'
+    if ($rawBytes.Length -eq 0) { return $entries }
+    $tokens = [System.Text.Encoding]::UTF8.GetString($rawBytes).Split([char]0)
+    $idx = 0
+    while ($idx + 1 -lt $tokens.Length) {
+        $meta = $tokens[$idx]
+        $relPath = $tokens[$idx + 1]
+        $idx += 2
+        if (-not $meta -or -not $relPath) { continue }
+        # Format: :<srcMode> <dstMode> <srcOid> <dstOid> <status>
+        if ($meta -match '^:\S+\s+(\S+)\s+\S+\s+([0-9a-fA-F]+)\s+([A-Za-z])') {
+            $dstMode = $Matches[1]
+            $dstOid = $Matches[2]
+            $status = $Matches[3]
+            if ($status -eq 'D') { continue }
+            if ($dstMode -ne '100644' -and $dstMode -ne '100755') { continue }
+            $entries.Add([PSCustomObject]@{
+                RelativePath = $relPath
+                ObjectId     = $dstOid
+                Size         = [int64]0
+            })
+        }
+    }
+    return $entries
+}
+
+function Start-GitCatFileProcess {
+    param(
+        [string]$GitExe,
+        [string]$Vault,
+        [string]$BatchArg
+    )
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $GitExe
+    $startInfo.Arguments = (@('-C', $Vault, 'cat-file', $BatchArg) | ForEach-Object { ConvertTo-NativeArgument $_ }) -join ' '
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardInput = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    return [System.Diagnostics.Process]::Start($startInfo)
+}
+
+function Test-SyncIgnoreCompiled {
+    param(
+        [string]$RelativePath,
+        [System.Management.Automation.WildcardPattern[]]$Wildcards
+    )
+    if ($Wildcards.Length -eq 0) { return $false }
     $normalizedPath = $RelativePath.Replace('\', '/')
-    foreach ($pattern in $Patterns) {
-        $normalizedPattern = $pattern.Trim().Replace('\', '/')
-        if (-not $normalizedPattern) { continue }
-        $wildcard = New-Object System.Management.Automation.WildcardPattern($normalizedPattern, [System.Management.Automation.WildcardOptions]::IgnoreCase)
+    foreach ($wildcard in $Wildcards) {
         if ($wildcard.IsMatch($normalizedPath)) { return $true }
     }
     return $false
@@ -259,57 +333,132 @@ function Unstage-All {
 function Assert-StagedSafety {
     param([string]$GitExe, [bool]$HasHead)
     if ($SkipSafetyGates) { return }
-    $patterns = @()
+    $wildcardList = New-Object 'System.Collections.Generic.List[System.Management.Automation.WildcardPattern]'
     $syncIgnorePath = Join-Path $script:StatusVault '.syncignore'
     if (Test-Path -LiteralPath $syncIgnorePath -PathType Leaf) {
-        $patterns = @(Get-Content -LiteralPath $syncIgnorePath -Encoding UTF8 | ForEach-Object {
-            $entry = $_.Trim()
-            if ($entry -and -not $entry.StartsWith('#', [System.StringComparison]::Ordinal)) { $entry }
-        })
-    }
-    foreach ($relativePath in (Get-StagedPaths -GitExe $GitExe)) {
-        if (Test-SyncIgnore -RelativePath $relativePath -Patterns $patterns) { continue }
-        $stageResult = Invoke-GitCapture -GitExe $GitExe -GitArgs @('ls-files', '--stage', '--', $relativePath)
-        if ($stageResult.ExitCode -ne 0 -or $stageResult.Output.Count -eq 0) { continue }
-        $stageLine = [string]$stageResult.Output[0]
-        if ($stageLine -notmatch '^\d+\s+([0-9a-fA-F]+)\s+0\t') { continue }
-        $objectId = $Matches[1]
-        $sizeResult = Invoke-GitCapture -GitExe $GitExe -GitArgs @('cat-file', '-s', $objectId)
-        if ($sizeResult.ExitCode -ne 0) { throw "Could not inspect staged file size: $relativePath" }
-        $fileSize = [int64](($sizeResult.Output | Out-String).Trim())
-        $sizeMB = $fileSize / 1MB
-        if ($sizeMB -gt $MaxFileMB) {
-            Unstage-All -GitExe $GitExe -HasHead $HasHead
-            $rule = 'MaxFileMB'
-            $detail = "Safety gate blocked '$relativePath' (rule $rule, $([math]::Round($sizeMB, 2)) MB)."
-            Write-SyncLog "BLOCKED: $detail"
-            Complete-Sync -Outcome Blocked -ErrorText $detail -ErrorReason "Safety gate: $rule" -NotificationMessage "Sync blocked by $rule for $relativePath."
-            throw $detail
-        }
-        if ($fileSize -gt 5MB) { continue }
-        $bytes = Get-GitBlobBytes -GitExe $GitExe -Vault $script:StatusVault -ObjectId $objectId
-        $nulLimit = [Math]::Min(8192, $bytes.Length)
-        $isBinary = $false
-        for ($byteIndex = 0; $byteIndex -lt $nulLimit; $byteIndex++) {
-            if ($bytes[$byteIndex] -eq 0) { $isBinary = $true; break }
-        }
-        if ($isBinary) { continue }
-        $text = [System.Text.Encoding]::UTF8.GetString($bytes)
-        $secretRules = @(
-            [PSCustomObject]@{ Name = 'PEM private key header'; Pattern = ('-----BE' + 'GIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----') },
-            [PSCustomObject]@{ Name = 'GitHub token prefix'; Pattern = ('(?<![A-Za-z0-9_])(?:gh' + 'p_|gh' + 'o_|gh' + 's_)[A-Za-z0-9]{20,}\b|(?<![A-Za-z0-9_])github' + '_pat_[A-Za-z0-9_]{20,}\b') },
-            [PSCustomObject]@{ Name = 'AWS access key'; Pattern = ('(?<![A-Za-z0-9])AK' + 'IA[A-Z0-9]{16}\b') },
-            [PSCustomObject]@{ Name = 'sk API key'; Pattern = ('(?<![A-Za-z0-9_-])s' + 'k-(?:proj-|live-|test-|ant-)?[A-Za-z0-9_-]{20,}\b') }
-        )
-        foreach ($rule in $secretRules) {
-            if ($text -match $rule.Pattern) {
-                Unstage-All -GitExe $GitExe -HasHead $HasHead
-                $detail = "Safety gate blocked '$relativePath' (rule $($rule.Name))."
-                Write-SyncLog "BLOCKED: $detail"
-                Complete-Sync -Outcome Blocked -ErrorText $detail -ErrorReason "Safety gate: $($rule.Name)" -NotificationMessage "Sync blocked by $($rule.Name) in $relativePath."
-                throw $detail
+        foreach ($rawLine in [System.IO.File]::ReadAllLines($syncIgnorePath, [System.Text.Encoding]::UTF8)) {
+            $entry = $rawLine.Trim()
+            if ($entry -and -not $entry.StartsWith('#', [System.StringComparison]::Ordinal)) {
+                $normalizedPattern = $entry.Replace('\', '/')
+                $wildcardList.Add((New-Object System.Management.Automation.WildcardPattern($normalizedPattern, [System.Management.Automation.WildcardOptions]::IgnoreCase)))
             }
         }
+    }
+    $wildcards = $wildcardList.ToArray()
+
+    $stagedEntries = Get-StagedDiffEntries -GitExe $GitExe -Vault $script:StatusVault
+    $candidates = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($entry in $stagedEntries) {
+        if (-not (Test-SyncIgnoreCompiled -RelativePath $entry.RelativePath -Wildcards $wildcards)) {
+            $candidates.Add($entry)
+        }
+    }
+    if ($candidates.Count -eq 0) { return }
+
+    # 1. Batch-check all staged blob sizes in a single git cat-file --batch-check process
+    $textCandidates = New-Object 'System.Collections.Generic.List[object]'
+    $checkProc = $null
+    try {
+        $checkProc = Start-GitCatFileProcess -GitExe $GitExe -Vault $script:StatusVault -BatchArg '--batch-check'
+        $checkErrTask = $checkProc.StandardError.ReadToEndAsync()
+        $checkIn = $checkProc.StandardInput
+        $checkOut = $checkProc.StandardOutput
+        foreach ($item in $candidates) {
+            $checkIn.Write($item.ObjectId + "`n")
+            $checkIn.Flush()
+            $header = $checkOut.ReadLine()
+            if ($null -eq $header) {
+                throw "Could not inspect staged file size: $($item.RelativePath) ($($checkErrTask.Result.Trim()))"
+            }
+            $parts = $header.Split(' ')
+            if ($parts.Length -lt 3 -or $parts[1] -ne 'blob') { continue }
+            $fileSize = [int64]$parts[2]
+            $item.Size = $fileSize
+            $sizeMB = $fileSize / 1MB
+            if ($sizeMB -gt $MaxFileMB) {
+                $checkIn.Close()
+                $checkProc.WaitForExit()
+                $checkProc.Dispose()
+                $checkProc = $null
+                Unstage-All -GitExe $GitExe -HasHead $HasHead
+                $rule = 'MaxFileMB'
+                $detail = "Safety gate blocked '$($item.RelativePath)' (rule $rule, $([math]::Round($sizeMB, 2)) MB)."
+                Write-SyncLog "BLOCKED: $detail"
+                Complete-Sync -Outcome Blocked -ErrorText $detail -ErrorReason "Safety gate: $rule" -NotificationMessage "Sync blocked by $rule for $($item.RelativePath)."
+                throw $detail
+            }
+            if ($fileSize -le 5MB) {
+                $textCandidates.Add($item)
+            }
+        }
+        $checkIn.Close()
+        $checkProc.WaitForExit()
+        if ($checkProc.ExitCode -ne 0) {
+            throw "Could not inspect staged file sizes: $($checkErrTask.Result.Trim())"
+        }
+    } finally {
+        if ($null -ne $checkProc) { $checkProc.Dispose() }
+    }
+
+    if ($textCandidates.Count -eq 0) { return }
+
+    # 2. Precompile secret rules once and stream all <=5MB blobs via a single git cat-file --batch process
+    $rxOpts = [System.Text.RegularExpressions.RegexOptions]::Compiled
+    $secretRules = @(
+        [PSCustomObject]@{ Name = 'PEM private key header'; Regex = (New-Object System.Text.RegularExpressions.Regex (('-----BE' + 'GIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----'), $rxOpts)) },
+        [PSCustomObject]@{ Name = 'GitHub token prefix'; Regex = (New-Object System.Text.RegularExpressions.Regex (('(?<![A-Za-z0-9_])(?:gh' + 'p_|gh' + 'o_|gh' + 's_)[A-Za-z0-9]{20,}\b|(?<![A-Za-z0-9_])github' + '_pat_[A-Za-z0-9_]{20,}\b'), $rxOpts)) },
+        [PSCustomObject]@{ Name = 'AWS access key'; Regex = (New-Object System.Text.RegularExpressions.Regex (('(?<![A-Za-z0-9])AK' + 'IA[A-Z0-9]{16}\b'), $rxOpts)) },
+        [PSCustomObject]@{ Name = 'sk API key'; Regex = (New-Object System.Text.RegularExpressions.Regex (('(?<![A-Za-z0-9_-])s' + 'k-(?:proj-|live-|test-|ant-)?[A-Za-z0-9_-]{20,}\b'), $rxOpts)) }
+    )
+
+    $batchProc = $null
+    try {
+        $batchProc = Start-GitCatFileProcess -GitExe $GitExe -Vault $script:StatusVault -BatchArg '--batch'
+        $batchErrTask = $batchProc.StandardError.ReadToEndAsync()
+        $batchIn = $batchProc.StandardInput
+        $batchStream = $batchProc.StandardOutput.BaseStream
+        foreach ($item in $textCandidates) {
+            $batchIn.Write($item.ObjectId + "`n")
+            $batchIn.Flush()
+            $header = Read-AsciiLineFromStream -Stream $batchStream
+            if ($null -eq $header) {
+                throw "Could not read staged Git object: $($item.RelativePath) ($($batchErrTask.Result.Trim()))"
+            }
+            $parts = $header.Split(' ')
+            if ($parts.Length -lt 3 -or $parts[1] -ne 'blob') { continue }
+            $blobSize = [int]$parts[2]
+            $bytes = Read-ExactBytesFromStream -Stream $batchStream -Count $blobSize
+            # Consume trailing LF emitted by git cat-file --batch
+            [void]$batchStream.ReadByte()
+
+            $nulLimit = [Math]::Min(8192, $bytes.Length)
+            $isBinary = $false
+            for ($byteIndex = 0; $byteIndex -lt $nulLimit; $byteIndex++) {
+                if ($bytes[$byteIndex] -eq 0) { $isBinary = $true; break }
+            }
+            if ($isBinary) { continue }
+            $text = [System.Text.Encoding]::UTF8.GetString($bytes)
+            foreach ($rule in $secretRules) {
+                if ($rule.Regex.IsMatch($text)) {
+                    $batchIn.Close()
+                    $batchProc.WaitForExit()
+                    $batchProc.Dispose()
+                    $batchProc = $null
+                    Unstage-All -GitExe $GitExe -HasHead $HasHead
+                    $detail = "Safety gate blocked '$($item.RelativePath)' (rule $($rule.Name))."
+                    Write-SyncLog "BLOCKED: $detail"
+                    Complete-Sync -Outcome Blocked -ErrorText $detail -ErrorReason "Safety gate: $($rule.Name)" -NotificationMessage "Sync blocked by $($rule.Name) in $($item.RelativePath)."
+                    throw $detail
+                }
+            }
+        }
+        $batchIn.Close()
+        $batchProc.WaitForExit()
+        if ($batchProc.ExitCode -ne 0) {
+            throw "Could not read staged Git objects: $($batchErrTask.Result.Trim())"
+        }
+    } finally {
+        if ($null -ne $batchProc) { $batchProc.Dispose() }
     }
 }
 
@@ -377,9 +526,10 @@ try {
         # Redirected hosts may not have a console encoding.
     }
 
-    $topLevelResult = Invoke-GitCapture -GitExe $git -GitArgs @('-C', $resolvedVault, 'rev-parse', '--show-toplevel')
-    $topLevel = if ($topLevelResult.ExitCode -eq 0) { ($topLevelResult.Output | Out-String).Trim() } else { '' }
-    if (-not $topLevel) { throw "Git repository not found at: $resolvedVault" }
+    $revParseResult = Invoke-GitCapture -GitExe $git -GitArgs @('-C', $resolvedVault, 'rev-parse', '--show-toplevel', '--git-dir')
+    $revParseLines = if ($revParseResult.ExitCode -eq 0) { @($revParseResult.Output | ForEach-Object { if ($null -ne $_) { $_.ToString().Trim() } } | Where-Object { $_ }) } else { @() }
+    if ($revParseLines.Count -lt 2) { throw "Git repository not found at: $resolvedVault" }
+    $topLevel = $revParseLines[0]
     $normTop = Get-NormalizedLocalPath -Path $topLevel
     $normVault = Get-NormalizedLocalPath -Path $resolvedVault
     if (-not [string]::Equals($normTop, $normVault, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -389,9 +539,7 @@ try {
             throw "Vault path is not a Git repository root: $resolvedVault (enclosing root: $normTop)"
         }
     }
-    $gitDirResult = Invoke-GitCapture -GitExe $git -GitArgs @('-C', $resolvedVault, 'rev-parse', '--git-dir')
-    if ($gitDirResult.ExitCode -ne 0) { throw "Git repository not found at: $resolvedVault" }
-    $gitDirText = ($gitDirResult.Output | Out-String).Trim()
+    $gitDirText = $revParseLines[1]
     $gitDir = if ([System.IO.Path]::IsPathRooted($gitDirText)) { $gitDirText } else { [System.IO.Path]::GetFullPath((Join-Path $resolvedVault $gitDirText)) }
 
     foreach ($stateFile in @('MERGE_HEAD', 'REBASE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG', 'index.lock')) {
@@ -407,6 +555,8 @@ try {
     if ($statusResult.ExitCode -ne 0) { throw "git status failed: $(($statusResult.Output | Out-String).Trim())" }
     $headOid = ''
     $activeBranch = ''
+    $upstreamBranch = ''
+    $hasUpstreamAb = $false
     $aheadCount = 0
     $behindCount = 0
     $dirtyCount = 0
@@ -418,11 +568,14 @@ try {
             $headOid = $textLine.Substring(13).Trim()
         } elseif ($textLine.StartsWith('# branch.head ', [System.StringComparison]::Ordinal)) {
             $activeBranch = $textLine.Substring(14).Trim()
+        } elseif ($textLine.StartsWith('# branch.upstream ', [System.StringComparison]::Ordinal)) {
+            $upstreamBranch = $textLine.Substring(18).Trim()
         } elseif ($textLine.StartsWith('# branch.ab ', [System.StringComparison]::Ordinal)) {
             $abText = $textLine.Substring(12).Trim()
             if ($abText -match '^\+(\d+)\s+-(\d+)$') {
                 $aheadCount = [int]$Matches[1]
                 $behindCount = [int]$Matches[2]
+                $hasUpstreamAb = $true
             }
         } elseif (-not $textLine.StartsWith('# ', [System.StringComparison]::Ordinal)) {
             if ($textLine.StartsWith('u ', [System.StringComparison]::Ordinal)) { $unmergedCount++ }
@@ -432,6 +585,7 @@ try {
     $script:StatusAhead = $aheadCount
     $script:StatusBehind = $behindCount
     $hasHead = ($headOid -and $headOid -ne '(initial)')
+    $needsAheadRecheck = (-not $hasUpstreamAb) -or ($upstreamBranch -ne "$Remote/$activeBranch")
     if ($unmergedCount -gt 0) {
         $skipMessage = "Unmerged Git conflict(s) detected ($unmergedCount file(s)). Resolve them manually before syncing."
         Write-SyncLog "SKIP: $skipMessage"
@@ -457,10 +611,13 @@ try {
         $pullResult = Invoke-GitCapture -GitExe $git -GitArgs @('pull', '--ff-only', '--', $Remote, $Branch)
         $pullDetail = ($pullResult.Output | ForEach-Object { $_.ToString() } | Out-String).Trim()
         if ($pullResult.ExitCode -eq 0) {
-            $afterResult = Invoke-GitCapture -GitExe $git -GitArgs @('rev-parse', 'HEAD')
-            $afterHead = if ($afterResult.ExitCode -eq 0) { ($afterResult.Output | Out-String).Trim() } else { '' }
-            if ($beforeHead -and $afterHead -and $beforeHead -ne $afterHead) {
-                Write-SyncLog "Pulled remote updates ($($beforeHead.Substring(0,7)) -> $($afterHead.Substring(0,7)))."
+            if ($pullDetail -notmatch '^(?i:Already up to date\.)$') {
+                $needsAheadRecheck = $true
+                $afterResult = Invoke-GitCapture -GitExe $git -GitArgs @('rev-parse', 'HEAD')
+                $afterHead = if ($afterResult.ExitCode -eq 0) { ($afterResult.Output | Out-String).Trim() } else { '' }
+                if ($beforeHead -and $afterHead -and $beforeHead -ne $afterHead) {
+                    Write-SyncLog "Pulled remote updates ($($beforeHead.Substring(0,7)) -> $($afterHead.Substring(0,7)))."
+                }
             }
         } elseif ($pullDetail -match 'Not possible to fast-forward|divergent') {
             throw 'Fast-forward pull failed: local and remote branches diverged.'
@@ -496,16 +653,18 @@ try {
             $commitResult = Invoke-GitCapture -GitExe $git -GitArgs @('commit', '-m', $commitMessage)
             if ($commitResult.ExitCode -ne 0) { throw "git commit failed: $(($commitResult.Output | Out-String).Trim())" }
             $hasHead = $true
+            $needsAheadRecheck = $true
         }
     }
 
     $localCommit = ''
-    if ($hasHead) {
+    if ($hasHead -and $SyncStrategy -in @('Rebase', 'ConflictCopy')) {
         $headResult = Invoke-GitCapture -GitExe $git -GitArgs @('rev-parse', 'HEAD')
         if ($headResult.ExitCode -eq 0) { $localCommit = ($headResult.Output | Out-String).Trim() }
     }
     $didConflictCopy = $false
     if ($SyncStrategy -in @('Rebase', 'ConflictCopy') -and $hasHead) {
+        $needsAheadRecheck = $true
         $pullResult = Invoke-GitCapture -GitExe $git -GitArgs @('pull', '--rebase', '--autostash', '--', $Remote, $Branch)
         if ($pullResult.ExitCode -ne 0) {
             $conflictPaths = @(Get-ConflictPaths -GitExe $git)
@@ -603,18 +762,20 @@ try {
         }
     }
 
-    $trackingResult = Invoke-GitCapture -GitExe $git -GitArgs @('show-ref', '--verify', '--quiet', $remoteTrackingRef)
-    if ($trackingResult.ExitCode -eq 0) {
-        $countResult = Invoke-GitCapture -GitExe $git -GitArgs @('rev-list', '--left-right', '--count', "HEAD...$remoteTrackingRef")
-        $countText = ($countResult.Output | Out-String).Trim()
-        if ($countResult.ExitCode -eq 0 -and $countText -match '^(\d+)\s+(\d+)$') {
-            $script:StatusAhead = [int]$Matches[1]
-            $script:StatusBehind = [int]$Matches[2]
+    if ($needsAheadRecheck) {
+        $trackingResult = Invoke-GitCapture -GitExe $git -GitArgs @('show-ref', '--verify', '--quiet', $remoteTrackingRef)
+        if ($trackingResult.ExitCode -eq 0) {
+            $countResult = Invoke-GitCapture -GitExe $git -GitArgs @('rev-list', '--left-right', '--count', "HEAD...$remoteTrackingRef")
+            $countText = ($countResult.Output | Out-String).Trim()
+            if ($countResult.ExitCode -eq 0 -and $countText -match '^(\d+)\s+(\d+)$') {
+                $script:StatusAhead = [int]$Matches[1]
+                $script:StatusBehind = [int]$Matches[2]
+            }
+        } else {
+            $aheadResult = Invoke-GitCapture -GitExe $git -GitArgs @('rev-list', '--count', 'HEAD')
+            $aheadText = ($aheadResult.Output | Out-String).Trim()
+            if ($aheadResult.ExitCode -eq 0 -and $aheadText -match '^\d+$') { $script:StatusAhead = [int]$aheadText }
         }
-    } else {
-        $aheadResult = Invoke-GitCapture -GitExe $git -GitArgs @('rev-list', '--count', 'HEAD')
-        $aheadText = ($aheadResult.Output | Out-String).Trim()
-        if ($aheadResult.ExitCode -eq 0 -and $aheadText -match '^\d+$') { $script:StatusAhead = [int]$aheadText }
     }
     if ($script:StatusAhead -eq 0) {
         Write-SyncLog 'No vault changes to sync.'
