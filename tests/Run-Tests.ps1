@@ -8,6 +8,7 @@ $installMenuScript = Join-Path $repoRoot 'markitdown-explorer\install-context-me
 $uninstallMenuScript = Join-Path $repoRoot 'markitdown-explorer\uninstall-context-menu.ps1'
 $installTaskScript = Join-Path $repoRoot 'obsidian-github-sync\install-hourly-task.ps1'
 $uninstallTaskScript = Join-Path $repoRoot 'obsidian-github-sync\uninstall-hourly-task.ps1'
+$initializeVaultGitScript = Join-Path $repoRoot 'obsidian-github-sync\Initialize-VaultGit.ps1'
 $setupScript = Join-Path $repoRoot 'setup.ps1'
 
 $tests = New-Object 'System.Collections.Generic.List[object]'
@@ -43,6 +44,7 @@ $installMenuScript   = $Ctx.InstallMenuScript
 $uninstallMenuScript = $Ctx.UninstallMenuScript
 $installTaskScript   = $Ctx.InstallTaskScript
 $uninstallTaskScript = $Ctx.UninstallTaskScript
+$initializeVaultGitScript = $Ctx.InitializeVaultGitScript
 $setupScript         = $Ctx.SetupScript
 $psExe               = $Ctx.PsExe
 
@@ -113,7 +115,10 @@ function Invoke-ProcessCapture {
         $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
         $stderrTask = $proc.StandardError.ReadToEndAsync()
         if ($null -ne $StdinText) {
-            $proc.StandardInput.WriteLine($StdinText)
+            # Write raw encoded bytes to BaseStream so .NET Framework's StreamWriter does not prepend a UTF-8 BOM on CP65001 runners.
+            $stdinBytes = $proc.StandardInput.Encoding.GetBytes($StdinText + [Environment]::NewLine)
+            $proc.StandardInput.BaseStream.Write($stdinBytes, 0, $stdinBytes.Length)
+            $proc.StandardInput.BaseStream.Flush()
         }
         $proc.StandardInput.Close()
         $proc.WaitForExit()
@@ -133,7 +138,8 @@ function Invoke-ProcessCapture {
 
 function Invoke-TestGit {
     param([string[]]$GitArgs)
-    $argLine = ($GitArgs | ForEach-Object { Format-ProcessArg $_ }) -join ' '
+    $allArgs = @('-c', 'safe.bareRepository=all') + $GitArgs
+    $argLine = ($allArgs | ForEach-Object { Format-ProcessArg $_ }) -join ' '
     return Invoke-ProcessCapture -FileName 'git' -Arguments $argLine
 }
 
@@ -141,11 +147,12 @@ function Invoke-PsScript {
     param(
         [string]$ScriptPath,
         [string[]]$Arguments = @(),
-        [hashtable]$EnvOverrides = @{}
+        [hashtable]$EnvOverrides = @{},
+        [string]$StdinText = $null
     )
     $allArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ScriptPath) + $Arguments
     $argLine = ($allArgs | ForEach-Object { Format-ProcessArg $_ }) -join ' '
-    return Invoke-ProcessCapture -FileName $psExe -Arguments $argLine -EnvOverrides $EnvOverrides
+    return Invoke-ProcessCapture -FileName $psExe -Arguments $argLine -EnvOverrides $EnvOverrides -StdinText $StdinText
 }
 
 function Invoke-CmdLauncher {
@@ -193,8 +200,21 @@ New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null
 $passed = 0
 $failed = 0
 $setupFailed = $false
+$prevInputEncoding = $null
 
 try {
+    # On UTF-8 (CP65001) consoles under Windows PowerShell 5.1, [Console]::InputEncoding
+    # defaults to UTF8Encoding(true), causing Process.Start() to emit a UTF-8 BOM into
+    # redirected StandardInput streams. Switch to BOM-less UTF-8 for the test run.
+    try {
+        $currentInputEncoding = [Console]::InputEncoding
+        if ($null -ne $currentInputEncoding -and $currentInputEncoding.CodePage -eq 65001 -and $currentInputEncoding.GetPreamble().Length -gt 0) {
+            $prevInputEncoding = $currentInputEncoding
+            [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false)
+        }
+    } catch {
+        # Headless/redirected hosts may not expose a console handle
+    }
     # ------------------------------------------------------------
     # 1. Test-VaultHealth.ps1
     # ------------------------------------------------------------
@@ -497,6 +517,48 @@ Write-Output ("AFTER_UNSET_EXISTS=" + (Test-Path Env:GCM_INTERACTIVE))
         Write-Host '[SKIP] Git not available; skipping GitSync runtime tests.' -ForegroundColor Yellow
     }
 
+    if ($hasGit) {
+        Register-Test 'VaultGitWizard: initializes .gitignore, identity, remote, and skips sync safely' {
+            $vault = Join-Path $tempRoot 'vault-git-wizard'
+            $bare = Join-Path $tempRoot 'vault-git-wizard.git'
+            New-Item -ItemType Directory -Force -Path $vault | Out-Null
+            Write-Utf8NoBom (Join-Path $vault 'Note.md') 'wizard test'
+
+            $g = Invoke-TestGit @('init', '--bare', '-b', 'main', $bare)
+            Assert-True ($g.ExitCode -eq 0) "git init --bare failed: $($g.Output)"
+            $res = Invoke-PsScript -ScriptPath (Join-Path $repoRoot 'obsidian-github-sync\Initialize-VaultGit.ps1') -Arguments @(
+                '-VaultPath', $vault,
+                '-Branch', 'main',
+                '-Remote', 'origin',
+                '-RemoteUrl', $bare,
+                '-UserName', 'Test User',
+                '-UserEmail', 'test@example.com',
+                '-NoFilenames',
+                '-SkipInitialSync',
+                '-NonInteractive',
+                '-LogPath', (Join-Path $tempRoot 'vault-git-wizard.log')
+            )
+            Assert-True ($res.ExitCode -eq 0) "Vault Git wizard failed: $($res.Output)"
+            Assert-Contains $res.Output "Initialized the vault on branch 'main'"
+            Assert-Contains $res.Output "Configured remote 'origin'"
+
+            $gitignore = Get-Content -LiteralPath (Join-Path $vault '.gitignore') -Raw
+            Assert-Contains $gitignore '.obsidian/workspace.json'
+            Assert-Contains $gitignore '.obsidian/plugins/*/data.json'
+            Assert-Contains $gitignore '.trash/'
+
+            $name = Invoke-TestGit @('-C', $vault, 'config', '--local', 'user.name')
+            Assert-True ($name.ExitCode -eq 0) "git user.name lookup failed: $($name.Output)"
+            Assert-True ($name.Output.Trim() -eq 'Test User') "Unexpected user.name: $($name.Output)"
+            $email = Invoke-TestGit @('-C', $vault, 'config', '--local', 'user.email')
+            Assert-True ($email.ExitCode -eq 0) "git user.email lookup failed: $($email.Output)"
+            Assert-True ($email.Output.Trim() -eq 'test@example.com') "Unexpected user.email: $($email.Output)"
+            $remote = Invoke-TestGit @('-C', $vault, 'remote', 'get-url', 'origin')
+            Assert-True ($remote.ExitCode -eq 0) "git remote lookup failed: $($remote.Output)"
+            Assert-True ([string]::Equals($remote.Output.Trim(), $bare, [System.StringComparison]::OrdinalIgnoreCase)) "Unexpected remote URL: $($remote.Output)"
+        }
+    }
+
     # ------------------------------------------------------------
     # 3. convert-to-markdown.ps1 (overwrite guard & partial cleanup)
     # ------------------------------------------------------------
@@ -552,7 +614,7 @@ exit /b 2
     # ------------------------------------------------------------
     Register-Test 'Setup & install-hourly-task preserve drive-root handling' {
         $setupText = Get-Content -LiteralPath $setupScript -Raw -Encoding UTF8
-        Assert-Contains $setupText '^[A-Za-z]:[/\\]?$' 'setup.ps1 missing drive-root preservation regex'
+        Assert-Contains $setupText '^[A-Za-z]:[/\\]*$' 'setup.ps1 missing drive-root preservation regex'
 
         $installText = Get-Content -LiteralPath $installTaskScript -Raw -Encoding UTF8
         Assert-Contains $installText '$cliVault' 'install-hourly-task.ps1 missing drive-root quote escaping'
@@ -587,6 +649,438 @@ exit /b 2
         Assert-Contains $res.Output 'setup.ps1 was not found'
     }
 
+    Register-Test 'Setup: discovers existing Obsidian vaults from UTF-8 settings, sorts picker, and runs health check' {
+        $appData = Join-Path $tempRoot 'appdata-vault-picker'
+        $bracketVault = Join-Path $tempRoot 'Vault [Primary]'
+        $laterVault = Join-Path $tempRoot 'Later Vault'
+        $olderVault = Join-Path $tempRoot 'Older Vault'
+        New-Item -ItemType Directory -Force -Path $bracketVault, $laterVault, $olderVault | Out-Null
+        Write-Utf8NoBom (Join-Path $bracketVault '.obsidian\app.json') '{}'
+        Write-Utf8NoBom (Join-Path $bracketVault 'Home.md') 'Vault picker test.'
+        $settingsDir = Join-Path $appData 'Obsidian'
+        New-Item -ItemType Directory -Force -Path $settingsDir | Out-Null
+        $settings = [PSCustomObject]@{
+            vaults = [ordered]@{
+                closedLater = [PSCustomObject]@{ path = $laterVault; ts = 300; open = $false }
+                openVault   = [PSCustomObject]@{ path = $bracketVault; ts = 1; open = $true }
+                closedOlder = [PSCustomObject]@{ path = $olderVault; ts = 300; open = $false }
+                missing     = [PSCustomObject]@{ path = (Join-Path $tempRoot 'missing-vault'); ts = 900; open = $true }
+            }
+        } | ConvertTo-Json -Depth 6 -Compress
+        Write-Utf8NoBom (Join-Path $settingsDir 'obsidian.json') $settings
+
+        $res = Invoke-PsScript -ScriptPath $setupScript -EnvOverrides @{ APPDATA = $appData } -StdinText "5`n1`n0"
+        Assert-True ($res.ExitCode -eq 0) "Setup picker failed: $($res.Output)"
+        Assert-Contains $res.Output 'Discovered Obsidian vaults: 3'
+        Assert-Contains $res.Output "[1] Vault [Primary] ($bracketVault)"
+        Assert-Contains $res.Output "[2] Later Vault ($laterVault)"
+        Assert-Contains $res.Output "[3] Older Vault ($olderVault)"
+        Assert-Contains $res.Output '=== Vault Health Check'
+        Assert-Contains $res.Output '=== OVERALL: PASS'
+        Assert-True ($res.Output.IndexOf('missing-vault', [System.StringComparison]::Ordinal) -lt 0) 'Missing vault folder appeared in the picker.'
+    }
+
+    Register-Test 'Setup: accepts forward-slash direct vault paths from the picker' {
+        $appData = Join-Path $tempRoot 'appdata-forward-slash-picker'
+        $listedVault = Join-Path $tempRoot 'listed-picker-vault'
+        $directVault = Join-Path $tempRoot 'direct-picker-vault'
+        New-Item -ItemType Directory -Force -Path $listedVault, $directVault | Out-Null
+        Write-Utf8NoBom (Join-Path $directVault '.obsidian\app.json') '{}'
+        $settingsDir = Join-Path $appData 'Obsidian'
+        New-Item -ItemType Directory -Force -Path $settingsDir | Out-Null
+        $settings = [PSCustomObject]@{
+            vaults = [ordered]@{
+                listed = [PSCustomObject]@{ path = $listedVault; ts = 1; open = $false }
+            }
+        } | ConvertTo-Json -Depth 6 -Compress
+        Write-Utf8NoBom (Join-Path $settingsDir 'obsidian.json') $settings
+
+        $forwardPath = $directVault.Replace('\', '/')
+        $res = Invoke-PsScript -ScriptPath $setupScript -EnvOverrides @{ APPDATA = $appData } -StdinText "5`n$forwardPath`n0"
+        Assert-True ($res.ExitCode -eq 0) "Setup picker rejected a forward-slash path: $($res.Output)"
+        Assert-Contains $res.Output '=== Vault Health Check'
+        Assert-Contains $res.Output 'Obsidian JSONs valid: 1/1'
+    }
+
+    Register-Test 'Setup: treats JSON string false as closed when sorting discovered vaults' {
+        $appData = Join-Path $tempRoot 'appdata-open-string-false'
+        $openVault = Join-Path $tempRoot 'open-sort-vault'
+        $falseVault = Join-Path $tempRoot 'string-false-sort-vault'
+        New-Item -ItemType Directory -Force -Path $openVault, $falseVault | Out-Null
+        $settingsDir = Join-Path $appData 'Obsidian'
+        New-Item -ItemType Directory -Force -Path $settingsDir | Out-Null
+        $settings = [PSCustomObject]@{
+            vaults = [ordered]@{
+                stringFalse = [PSCustomObject]@{ path = $falseVault; ts = 999999; open = 'false' }
+                openTrue    = [PSCustomObject]@{ path = $openVault; ts = 1; open = $true }
+            }
+        } | ConvertTo-Json -Depth 6 -Compress
+        Write-Utf8NoBom (Join-Path $settingsDir 'obsidian.json') $settings
+
+        $res = Invoke-PsScript -ScriptPath $setupScript -EnvOverrides @{ APPDATA = $appData } -StdinText "5`n0`n0"
+        Assert-True ($res.ExitCode -eq 0) "Setup vault sorting failed: $($res.Output)"
+        $openPosition = $res.Output.IndexOf("[1] open-sort-vault ($openVault)", [System.StringComparison]::Ordinal)
+        $falsePosition = $res.Output.IndexOf("[2] string-false-sort-vault ($falseVault)", [System.StringComparison]::Ordinal)
+        Assert-True ($openPosition -ge 0 -and $falsePosition -gt $openPosition) 'A JSON string "false" vault sorted above an open true vault.'
+    }
+
+    Register-Test 'Setup: option 3 offers Git wizard for a non-Git vault and aborts on decline' {
+        $appData = Join-Path $tempRoot 'appdata-non-git-wizard-decline'
+        $vault = Join-Path $tempRoot 'non-git-wizard-decline'
+        New-Item -ItemType Directory -Force -Path $vault | Out-Null
+        $settingsDir = Join-Path $appData 'Obsidian'
+        New-Item -ItemType Directory -Force -Path $settingsDir | Out-Null
+        $settings = [PSCustomObject]@{
+            vaults = [ordered]@{
+                vault = [PSCustomObject]@{ path = $vault; ts = 1; open = $false }
+            }
+        } | ConvertTo-Json -Depth 6 -Compress
+        Write-Utf8NoBom (Join-Path $settingsDir 'obsidian.json') $settings
+
+        $res = Invoke-PsScript -ScriptPath $setupScript -EnvOverrides @{ APPDATA = $appData } -StdinText "3`n1`n`n`n`n`nY`nn`n0"
+        Assert-True ($res.ExitCode -eq 0) "Setup did not abort cleanly after declining Git setup: $($res.Output)"
+        Assert-Contains (Get-Content -LiteralPath $setupScript -Raw -Encoding UTF8) 'This vault lacks a Git repository or the selected remote. Run the Git setup wizard now? (Y/n)'
+        Assert-Contains $res.Output 'Git setup is incomplete'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $vault '.git'))) 'Declining the Git wizard initialized a repository.'
+    }
+
+    Register-Test 'Setup: missing or corrupt Obsidian settings return an empty vault list' {
+        $missingAppData = Join-Path $tempRoot 'appdata-missing'
+        New-Item -ItemType Directory -Force -Path $missingAppData | Out-Null
+        $missing = Invoke-PsScript -ScriptPath $setupScript -EnvOverrides @{ APPDATA = $missingAppData } -StdinText '0'
+        Assert-True ($missing.ExitCode -eq 0) "Setup failed with missing settings: $($missing.Output)"
+        Assert-Contains $missing.Output 'Discovered Obsidian vaults: 0'
+
+        $corruptAppData = Join-Path $tempRoot 'appdata-corrupt'
+        $corruptSettings = Join-Path $corruptAppData 'Obsidian\obsidian.json'
+        Write-Utf8NoBom $corruptSettings '{broken'
+        $corrupt = Invoke-PsScript -ScriptPath $setupScript -EnvOverrides @{ APPDATA = $corruptAppData } -StdinText '0'
+        Assert-True ($corrupt.ExitCode -eq 0) "Setup failed with corrupt settings: $($corrupt.Output)"
+        Assert-Contains $corrupt.Output 'Discovered Obsidian vaults: 0'
+    }
+
+    Register-Test 'Setup: status header and menu exit are available without sibling folders' {
+        $copiedDir = Join-Path $tempRoot 'setup-alone'
+        New-Item -ItemType Directory -Force -Path $copiedDir | Out-Null
+        $copiedSetup = Join-Path $copiedDir 'setup.ps1'
+        Copy-Item -LiteralPath $setupScript -Destination $copiedSetup
+        $appData = Join-Path $tempRoot 'appdata-empty-status'
+        New-Item -ItemType Directory -Force -Path $appData | Out-Null
+        $res = Invoke-PsScript -ScriptPath $copiedSetup -EnvOverrides @{ APPDATA = $appData } -StdinText '0'
+        Assert-True ($res.ExitCode -eq 0) "Standalone setup did not exit cleanly: $($res.Output)"
+        Assert-Contains $res.Output '=== Live Status ==='
+        Assert-Contains $res.Output 'Git:'
+        Assert-Contains $res.Output 'MarkItDown:'
+        Assert-Contains $res.Output 'Explorer .pdf menu:'
+        Assert-Contains $res.Output 'Explorer .docx menu:'
+        Assert-Contains $res.Output 'Explorer .pptx menu:'
+        Assert-Contains $res.Output 'Explorer .xlsx menu:'
+        Assert-Contains $res.Output 'Obsidian sync tasks:'
+        Assert-Contains $res.Output 'Discovered Obsidian vaults: 0'
+        Assert-Contains $res.Output 'Goodbye.'
+    }
+
+    Register-Test 'Setup: Sync Log shows requested tail and handles missing log cleanly' {
+        $missingLog = Join-Path $tempRoot 'setup-log-missing.log'
+        $resMissing = Invoke-PsScript -ScriptPath $setupScript -Arguments @('-SyncLogPath', $missingLog) -StdinText "7`n0"
+        Assert-True ($resMissing.ExitCode -eq 0) "Missing Sync Log failed: $($resMissing.Output)"
+        Assert-Contains $resMissing.Output 'Sync log not found:'
+
+        $logPath = Join-Path $tempRoot 'setup-log-view.log'
+        Write-Utf8NoBom $logPath "first line`nsecond line`nlast line"
+        $res = Invoke-PsScript -ScriptPath $setupScript -Arguments @('-SyncLogPath', $logPath, '-DefaultLogLines', '2') -StdinText "7`n`n0"
+        Assert-True ($res.ExitCode -eq 0) "Sync Log menu failed: $($res.Output)"
+        Assert-Contains $res.Output 'second line'
+        Assert-Contains $res.Output 'last line'
+        Assert-True ($res.Output.IndexOf('first line', [System.StringComparison]::Ordinal) -lt 0) 'Sync Log displayed more than the requested tail.'
+
+        $resCustom = Invoke-PsScript -ScriptPath $setupScript -Arguments @('-SyncLogPath', $logPath, '-DefaultLogLines', '30') -StdinText "7`n1`n0"
+        Assert-True ($resCustom.ExitCode -eq 0) "Sync Log custom count failed: $($resCustom.Output)"
+        Assert-Contains $resCustom.Output 'last line'
+        Assert-True ($resCustom.Output.IndexOf('second line', [System.StringComparison]::Ordinal) -lt 0) 'Sync Log ignored user-entered line count.'
+    }
+
+    if ($hasGit) {
+        Register-Test 'Setup: Sync Now invokes the selected discovered vault and writes to SyncLogPath' {
+            $appData = Join-Path $tempRoot 'appdata-sync-now'
+            $settingsDir = Join-Path $appData 'Obsidian'
+            $vault = Join-Path $tempRoot 'setup-sync-now-vault'
+            $bareRemote = Join-Path $tempRoot 'setup-sync-now-remote.git'
+            $syncNowLog = Join-Path $tempRoot 'setup-sync-now.log'
+            New-Item -ItemType Directory -Force -Path $settingsDir, $vault | Out-Null
+            Write-Utf8NoBom (Join-Path $vault 'SyncNow.md') 'sync now test'
+            $init = Invoke-TestGit @('init', '--bare', '--initial-branch=main', $bareRemote)
+            Assert-True ($init.ExitCode -eq 0) "Could not create Sync Now test remote: $($init.Output)"
+            $init = Invoke-TestGit @('-C', $vault, 'init', '-b', 'main')
+            Assert-True ($init.ExitCode -eq 0) "Could not initialize Sync Now test vault: $($init.Output)"
+            [void](Invoke-TestGit @('-C', $vault, 'config', 'user.name', 'Test User'))
+            [void](Invoke-TestGit @('-C', $vault, 'config', 'user.email', 'test@example.invalid'))
+            [void](Invoke-TestGit @('-C', $vault, 'remote', 'add', 'origin', $bareRemote))
+            $settings = [PSCustomObject]@{
+                vaults = [PSCustomObject]@{
+                    test = [PSCustomObject]@{ path = $vault; ts = 1; open = $true }
+                }
+            } | ConvertTo-Json -Depth 5 -Compress
+            Write-Utf8NoBom (Join-Path $settingsDir 'obsidian.json') $settings
+
+            $inputText = "6`n1`n0"
+            try {
+                $schedule = New-Object -ComObject Schedule.Service
+                $schedule.Connect()
+                $rootFolder = $schedule.GetFolder('\')
+                foreach ($task in $rootFolder.GetTasks(1)) {
+                    $matched = ($task.Name -match '(?i)obsidian.*sync|sync.*obsidian')
+                    if (-not $matched) {
+                        try {
+                            foreach ($action in $task.Definition.Actions) {
+                                if ([int]$action.Type -eq 0 -and ([string]$action.Arguments) -match '(?i)sync-vault-github\.ps1') {
+                                    $matched = $true
+                                    break
+                                }
+                            }
+                        } catch {}
+                    }
+                    if ($matched) {
+                        $inputText = "6`nV`n1`n0"
+                        break
+                    }
+                }
+            } catch {}
+            $res = Invoke-PsScript -ScriptPath $setupScript -Arguments @('-SyncLogPath', $syncNowLog) -EnvOverrides @{ APPDATA = $appData } -StdinText $inputText
+            Assert-True ($res.ExitCode -eq 0) "Sync Now failed: $($res.Output)"
+            Assert-Contains $res.Output 'Synced vault to GitHub'
+            Assert-True (Test-Path -LiteralPath $syncNowLog -PathType Leaf) 'Sync Now did not write to -SyncLogPath.'
+            $remoteHead = Invoke-TestGit @('-C', $bareRemote, 'rev-parse', '--verify', 'refs/heads/main')
+            Assert-True ($remoteHead.ExitCode -eq 0) "Sync Now did not update the bare remote: $($remoteHead.Output)"
+        }
+    }
+
+    Register-Test 'Setup: menu retains options 1-8 and exit option 0' {
+        $appData = Join-Path $tempRoot 'appdata-menu'
+        New-Item -ItemType Directory -Force -Path $appData | Out-Null
+        $res = Invoke-PsScript -ScriptPath $setupScript -EnvOverrides @{ APPDATA = $appData } -StdinText '0'
+        Assert-True ($res.ExitCode -eq 0) "Setup menu exit failed: $($res.Output)"
+        foreach ($label in @(
+            '1. Install MarkItDown Explorer',
+            '2. Uninstall MarkItDown Explorer',
+            '3. Install Hourly Obsidian GitHub Sync task',
+            '4. Uninstall Hourly Obsidian GitHub Sync task',
+            '5. Run Vault Health Check',
+            '6. Sync Vault Now',
+            '7. View Sync Log',
+            '8. Bootstrap Vault for Git Sync',
+            '0. Exit'
+        )) {
+            Assert-Contains $res.Output $label
+        }
+    }
+
+    if ($hasGit) {
+        Register-Test 'Initialize-VaultGit: creates protections, initializes Git, sets identity, remote, and verifies first sync' {
+            $vault = Join-Path $tempRoot 'initialize-vault-first-sync'
+            $bareRemote = Join-Path $tempRoot 'initialize-vault-first-sync.git'
+            New-Item -ItemType Directory -Force -Path $vault | Out-Null
+            Write-Utf8NoBom (Join-Path $vault 'FirstNote.md') 'first sync content'
+            $bareResult = Invoke-TestGit @('init', '--bare', '--initial-branch=main', $bareRemote)
+            Assert-True ($bareResult.ExitCode -eq 0) "Could not create bare remote: $($bareResult.Output)"
+            $logPath = Join-Path $tempRoot 'initialize-first-sync.log'
+            $res = Invoke-PsScript -ScriptPath $initializeVaultGitScript -Arguments @(
+                '-VaultPath', $vault,
+                '-RemoteUrl', $bareRemote,
+                '-UserName', 'Test User',
+                '-UserEmail', 'test@example.invalid',
+                '-LogPath', $logPath,
+                '-NonInteractive'
+            )
+            Assert-True ($res.ExitCode -eq 0) "Initialize-VaultGit failed: $($res.Output)"
+            Assert-Contains $res.Output 'Created the recommended vault .gitignore.'
+            Assert-Contains $res.Output "Initialized the vault on branch 'main'."
+            Assert-Contains $res.Output "Configured remote 'origin'."
+            Assert-Contains $res.Output "Verified first sync to 'origin/main'."
+            $ignore = Get-Content -LiteralPath (Join-Path $vault '.gitignore') -Raw
+            Assert-Contains $ignore '.obsidian/plugins/*/data.json'
+            Assert-Contains $ignore '.trash/'
+            $identity = Invoke-TestGit @('-C', $vault, 'config', '--local', 'user.name')
+            Assert-True ($identity.ExitCode -eq 0 -and $identity.Output.Trim() -eq 'Test User') "Repo-local user.name was not set: $($identity.Output)"
+            $remoteHead = Invoke-TestGit @('-C', $bareRemote, 'rev-parse', '--verify', 'refs/heads/main')
+            Assert-True ($remoteHead.ExitCode -eq 0) "First sync did not update the bare remote: $($remoteHead.Output)"
+            Assert-True (Test-Path -LiteralPath $logPath -PathType Leaf) 'Initialize-VaultGit did not write its log.'
+        }
+
+        Register-Test 'Initialize-VaultGit: preserves existing gitignore unless confirmed or explicitly overwritten' {
+            $vault = Join-Path $tempRoot 'initialize-vault-preserve-ignore'
+            New-Item -ItemType Directory -Force -Path $vault | Out-Null
+            $ignorePath = Join-Path $vault '.gitignore'
+            Write-Utf8NoBom $ignorePath 'keep this ignore file'
+            $commonArgs = @(
+                '-VaultPath', $vault,
+                '-UserName', 'Test User',
+                '-UserEmail', 'test@example.invalid',
+                '-NonInteractive',
+                '-SkipInitialSync',
+                '-LogPath', (Join-Path $tempRoot 'initialize-preserve.log')
+            )
+            $preserve = Invoke-PsScript -ScriptPath $initializeVaultGitScript -Arguments $commonArgs
+            Assert-True ($preserve.ExitCode -eq 0) "NonInteractive setup failed: $($preserve.Output)"
+            Assert-Contains (Get-Content -LiteralPath $ignorePath -Raw) 'keep this ignore file'
+            Assert-Contains $preserve.Output 'missing recommended privacy rules'
+
+            $confirmVault = Join-Path $tempRoot 'initialize-vault-confirm-ignore'
+            New-Item -ItemType Directory -Force -Path $confirmVault | Out-Null
+            $confirmIgnore = Join-Path $confirmVault '.gitignore'
+            Write-Utf8NoBom $confirmIgnore 'keep after decline'
+            $declineArgs = @(
+                '-VaultPath', $confirmVault,
+                '-UserName', 'Test User',
+                '-UserEmail', 'test@example.invalid',
+                '-SkipInitialSync',
+                '-LogPath', (Join-Path $tempRoot 'initialize-confirm.log')
+            )
+            # Pressing Enter defaults to No (preserve)
+            $defaultNo = Invoke-PsScript -ScriptPath $initializeVaultGitScript -Arguments $declineArgs -StdinText "`n`n"
+            Assert-True ($defaultNo.ExitCode -eq 0) "Default Enter decline failed: $($defaultNo.Output)"
+            Assert-Contains (Get-Content -LiteralPath $confirmIgnore -Raw) 'keep after decline'
+
+            # Explicit 'n' preserves
+            $decline = Invoke-PsScript -ScriptPath $initializeVaultGitScript -Arguments $declineArgs -StdinText "n`n`n"
+            Assert-True ($decline.ExitCode -eq 0) "Declining replacement failed: $($decline.Output)"
+            Assert-Contains (Get-Content -LiteralPath $confirmIgnore -Raw) 'keep after decline'
+
+            # Explicit 'Y' confirms replacement
+            $confirmYes = Invoke-PsScript -ScriptPath $initializeVaultGitScript -Arguments $declineArgs -StdinText "Y`n`n"
+            Assert-True ($confirmYes.ExitCode -eq 0) "Confirming replacement failed: $($confirmYes.Output)"
+            Assert-Contains (Get-Content -LiteralPath $confirmIgnore -Raw) '.obsidian/plugins/*/data.json'
+
+            $overwrite = Invoke-PsScript -ScriptPath $initializeVaultGitScript -Arguments ($commonArgs + @('-OverwriteGitignore'))
+            Assert-True ($overwrite.ExitCode -eq 0) "Explicit gitignore replacement failed: $($overwrite.Output)"
+            Assert-Contains (Get-Content -LiteralPath $ignorePath -Raw) '.obsidian/workspace.json'
+            Assert-True ((Get-Content -LiteralPath $ignorePath -Raw).IndexOf('keep this ignore file', [System.StringComparison]::Ordinal) -lt 0) 'Explicit overwrite retained old gitignore content.'
+        }
+
+        Register-Test 'Initialize-VaultGit: warns for unignored large files, skips ignored ones, and honors WhatIf' {
+            $vault = Join-Path $tempRoot 'initialize-vault-large-file'
+            New-Item -ItemType Directory -Force -Path $vault | Out-Null
+            Write-Utf8NoBom (Join-Path $vault 'large.dat') 'larger than zero'
+            Write-Utf8NoBom (Join-Path $vault 'secret.key') 'ignored by recommended gitignore'
+            $args = @(
+                '-VaultPath', $vault,
+                '-UserName', 'Test User',
+                '-UserEmail', 'test@example.invalid',
+                '-LargeFileWarnMB', '0',
+                '-NonInteractive',
+                '-SkipInitialSync',
+                '-LogPath', (Join-Path $tempRoot 'initialize-large.log')
+            )
+            $whatIf = Invoke-PsScript -ScriptPath $initializeVaultGitScript -Arguments ($args + @('-WhatIf'))
+            Assert-True ($whatIf.ExitCode -eq 0) "Initialize-VaultGit -WhatIf failed: $($whatIf.Output)"
+            Assert-Contains $whatIf.Output 'What if:'
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $vault '.git'))) '-WhatIf created a Git repository.'
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $vault '.gitignore'))) '-WhatIf created a .gitignore.'
+
+            $res = Invoke-PsScript -ScriptPath $initializeVaultGitScript -Arguments $args
+            Assert-True ($res.ExitCode -eq 0) "Large-file scan failed: $($res.Output)"
+            Assert-Contains $res.Output 'Large vault file'
+            Assert-Contains $res.Output 'large.dat'
+            Assert-True ($res.Output.IndexOf('secret.key', [System.StringComparison]::Ordinal) -lt 0) 'Ignored large file was warned unexpectedly.'
+        }
+
+        Register-Test 'Initialize-VaultGit: rejects invalid refs and leading-hyphen remote URLs' {
+            $vault = Join-Path $tempRoot 'initialize-vault-invalid-ref'
+            New-Item -ItemType Directory -Force -Path $vault | Out-Null
+            $baseArgs = @(
+                '-VaultPath', $vault,
+                '-UserName', 'Test User',
+                '-UserEmail', 'test@example.invalid',
+                '-NonInteractive',
+                '-SkipInitialSync',
+                '-LogPath', (Join-Path $tempRoot 'initialize-invalid.log')
+            )
+            $badBranch = Invoke-PsScript -ScriptPath $initializeVaultGitScript -Arguments ($baseArgs + @('-Branch', '-bad'))
+            Assert-True ($badBranch.ExitCode -ne 0) 'Initialize-VaultGit accepted an invalid branch.'
+            Assert-Contains $badBranch.Output 'Invalid branch name'
+            $badRemote = Invoke-PsScript -ScriptPath $initializeVaultGitScript -Arguments ($baseArgs + @('-Remote', '-bad'))
+            Assert-True ($badRemote.ExitCode -ne 0) 'Initialize-VaultGit accepted an invalid remote.'
+            Assert-Contains $badRemote.Output 'Invalid remote name'
+            $badUrl = Invoke-PsScript -ScriptPath $initializeVaultGitScript -Arguments ($baseArgs + @('-RemoteUrl', '-option'))
+            Assert-True ($badUrl.ExitCode -ne 0) 'Initialize-VaultGit accepted a leading-hyphen RemoteUrl.'
+            Assert-Contains $badUrl.Output 'RemoteUrl cannot begin with a hyphen'
+        }
+
+        Register-Test 'Initialize-VaultGit: rejects whitespace identity and ignores whitespace remote URLs' {
+            $emptyGlobalConfig = Join-Path $tempRoot 'empty-gitconfig'
+            Write-Utf8NoBom $emptyGlobalConfig ''
+            $gitConfigEnv = @{
+                GIT_CONFIG_GLOBAL   = $emptyGlobalConfig
+                GIT_CONFIG_NOSYSTEM = '1'
+            }
+            $commonArgs = @(
+                '-NonInteractive',
+                '-LogPath', (Join-Path $tempRoot 'initialize-whitespace.log')
+            )
+
+            $nameVault = Join-Path $tempRoot 'initialize-whitespace-name'
+            New-Item -ItemType Directory -Force -Path $nameVault | Out-Null
+            $blankName = Invoke-PsScript -ScriptPath $initializeVaultGitScript -Arguments (@(
+                '-VaultPath', $nameVault,
+                '-UserName', '   ',
+                '-UserEmail', 'valid@example.invalid'
+            ) + $commonArgs) -EnvOverrides $gitConfigEnv
+            Assert-True ($blankName.ExitCode -ne 0) 'Initialize-VaultGit accepted a whitespace-only UserName.'
+            Assert-Contains $blankName.Output 'Git user.name is missing'
+            $nameConfig = Invoke-TestGit @('-C', $nameVault, 'config', '--local', '--get', 'user.name')
+            Assert-True ($nameConfig.ExitCode -ne 0) 'Whitespace-only UserName created an empty repo-local config value.'
+
+            $emailVault = Join-Path $tempRoot 'initialize-whitespace-email'
+            New-Item -ItemType Directory -Force -Path $emailVault | Out-Null
+            $blankEmail = Invoke-PsScript -ScriptPath $initializeVaultGitScript -Arguments (@(
+                '-VaultPath', $emailVault,
+                '-UserName', 'Valid User',
+                '-UserEmail', '   '
+            ) + $commonArgs) -EnvOverrides $gitConfigEnv
+            Assert-True ($blankEmail.ExitCode -ne 0) 'Initialize-VaultGit accepted a whitespace-only UserEmail.'
+            Assert-Contains $blankEmail.Output 'Git user.email is missing'
+            $emailConfig = Invoke-TestGit @('-C', $emailVault, 'config', '--local', '--get', 'user.email')
+            Assert-True ($emailConfig.ExitCode -ne 0) 'Whitespace-only UserEmail created an empty repo-local config value.'
+
+            $remoteVault = Join-Path $tempRoot 'initialize-whitespace-remote'
+            New-Item -ItemType Directory -Force -Path $remoteVault | Out-Null
+            $blankRemote = Invoke-PsScript -ScriptPath $initializeVaultGitScript -Arguments (@(
+                '-VaultPath', $remoteVault,
+                '-UserName', 'Valid User',
+                '-UserEmail', 'valid@example.invalid',
+                '-RemoteUrl', '   '
+            ) + $commonArgs) -EnvOverrides $gitConfigEnv
+            Assert-True ($blankRemote.ExitCode -eq 0) "Whitespace-only RemoteUrl was not ignored: $($blankRemote.Output)"
+            Assert-Contains $blankRemote.Output 'No ''origin'' remote is configured'
+            $remoteList = Invoke-TestGit @('-C', $remoteVault, 'remote')
+            Assert-True ($remoteList.ExitCode -eq 0 -and [string]::IsNullOrWhiteSpace($remoteList.Output)) "Whitespace-only RemoteUrl added a remote: $($remoteList.Output)"
+        }
+
+        Register-Test 'Initialize-VaultGit: aborts cleanly when an existing repository has detached HEAD' {
+            $vault = Join-Path $tempRoot 'initialize-detached-head'
+            New-Item -ItemType Directory -Force -Path $vault | Out-Null
+            [void](Invoke-TestGit @('-C', $vault, 'init', '-b', 'main'))
+            Write-Utf8NoBom (Join-Path $vault 'Note.md') 'detached head test'
+            $commit = Invoke-TestGit @('-C', $vault, '-c', 'user.name=Test User', '-c', 'user.email=test@example.invalid', 'add', '-A')
+            Assert-True ($commit.ExitCode -eq 0) "Could not stage detached-HEAD fixture: $($commit.Output)"
+            $commit = Invoke-TestGit @('-C', $vault, '-c', 'user.name=Test User', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'fixture')
+            Assert-True ($commit.ExitCode -eq 0) "Could not commit detached-HEAD fixture: $($commit.Output)"
+            $detach = Invoke-TestGit @('-C', $vault, 'checkout', '--detach', 'HEAD')
+            Assert-True ($detach.ExitCode -eq 0) "Could not detach fixture HEAD: $($detach.Output)"
+
+            $res = Invoke-PsScript -ScriptPath $initializeVaultGitScript -Arguments @(
+                '-VaultPath', $vault,
+                '-UserName', 'Valid User',
+                '-UserEmail', 'valid@example.invalid',
+                '-NonInteractive',
+                '-SkipInitialSync',
+                '-LogPath', (Join-Path $tempRoot 'initialize-detached.log')
+            )
+            Assert-True ($res.ExitCode -ne 0) 'Initialize-VaultGit accepted a detached HEAD.'
+            Assert-Contains $res.Output 'existing Git repository has a detached HEAD'
+        }
+    }
+
     # ------------------------------------------------------------
     # 5. Expanded coverage: empty output, -WhatIf installers, VaultHealth checks #4-#9
     # ------------------------------------------------------------
@@ -603,8 +1097,10 @@ exit /b 2
         )
         Assert-True ($res.ExitCode -eq 0) "Expected exit 0, got $($res.ExitCode): $($res.Output)"
         Assert-Contains $res.Output '[WARN] Large files (>1 MB): 1'
-        Assert-Contains $res.Output 'large.bin'
-        Assert-True ($res.Output.IndexOf('small.txt', [System.StringComparison]::Ordinal) -lt 0) 'File below the threshold was reported as large.'
+        $largeLine = ($res.Output -split "\r?\n" | Where-Object { $_.IndexOf('[WARN] Large files', [System.StringComparison]::Ordinal) -ge 0 } | Select-Object -First 1)
+        Assert-True ($null -ne $largeLine) "Expected Large files output line. Output:`n$($res.Output)"
+        Assert-Contains $largeLine 'large.bin'
+        Assert-True ($largeLine.IndexOf('small.txt', [System.StringComparison]::Ordinal) -lt 0) "File below the threshold was reported as large: $largeLine"
     }
 
     Register-Test 'VaultHealth: reports missing scheduled task cleanly via Schedule.Service' {
@@ -1214,9 +1710,184 @@ exit /b 0
         }
     }
 
-    Register-Test 'Drive-root D:/ normalization parity across sync, install-hourly-task, and Test-VaultHealth' {
+    Register-Test 'VaultHealth: standard Markdown links, embeds, URL decoding, and backlink/attachment tracking' {
+        $vault = Join-Path $tempRoot 'vault-md-links'
+        $homeMd = @'
+Valid: [Spaced Note](Notes/My%20Note.md) [Titled](Notes/My%20Note.md "Tooltip") [Section](Notes/My%20Note.md#Heading)
+Embeds: ![Chart](Assets/Q1%20Chart.png) [Spec](<Docs/Spec (v1).pdf>)
+Ignored: [Web](https://example.com/test) [Mail](mailto:test@example.com) [URI](obsidian://open?vault=demo) [Anchor](#local)
+```md
+[IgnoredFence](Nope1.md)
+```
+%%[IgnoredObs](Nope2.md)%% <!-- [IgnoredHtml](Nope3.md) --> `[IgnoredInline](Nope4.md)`
+Broken: [Missing](Notes/Missing%20File.md) ![NoImg](../outside.png)
+'@
+        Write-Utf8NoBom (Join-Path $vault 'Home.md') $homeMd
+        Write-Utf8NoBom (Join-Path $vault 'Notes\My Note.md') '[Sibling](./Sibling.md) ![RelImg](../Assets/rel.png)'
+        Write-Utf8NoBom (Join-Path $vault 'Notes\Sibling.md') 'Reached via relative Markdown link.'
+        Write-Utf8NoBom (Join-Path $vault 'Assets\Q1 Chart.png') 'png1'
+        Write-Utf8NoBom (Join-Path $vault 'Assets\rel.png') 'png2'
+        Write-Utf8NoBom (Join-Path $vault 'Docs\Spec (v1).pdf') 'pdf1'
+
+        $res = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $vault)
+        Assert-True ($res.ExitCode -eq 0) "Expected exit 0, got $($res.ExitCode): $($res.Output)"
+        Assert-Contains $res.Output '[WARN] Broken Markdown links: 2'
+        Assert-Contains $res.Output 'Notes/Missing%20File.md'
+        Assert-Contains $res.Output '../outside.png'
+        Assert-Contains $res.Output '[PASS] Orphan notes: 0'
+        Assert-Contains $res.Output '[PASS] Unused attachments: 0 (0.00 MB)'
+    }
+
+    Register-Test 'VaultHealth: unused attachments across .md and .canvas, excludes dotfiles, supports -SkipAttachments' {
+        $vault = Join-Path $tempRoot 'vault-attachments'
+        Write-Utf8NoBom (Join-Path $vault '.obsidian\plugins\demo\icon.png') 'obsidian-icon'
+        Write-Utf8NoBom (Join-Path $vault '.gitignore') '*.tmp'
+        Write-Utf8NoBom (Join-Path $vault '.hidden\secret.bin') 'dotdir-file'
+        Write-Utf8NoBom (Join-Path $vault 'Home.md') '![[used-wiki.png]] ![md](Assets/used-md.png)'
+        $canvasJson = @'
+{
+  "nodes": [
+    { "id": "1", "type": "file", "file": "Assets/used-canvas-file.pdf" },
+    { "id": "2", "type": "group", "background": "Assets/used-canvas-bg.jpg" },
+    { "id": "3", "type": "text", "text": "See ![[used-canvas-text.png]] and [Doc](Assets/used%20canvas%20md.pdf)" }
+  ],
+  "edges": []
+}
+'@
+        Write-Utf8NoBom (Join-Path $vault 'Board.canvas') $canvasJson
+        Write-Utf8NoBom (Join-Path $vault 'Assets\used-wiki.png') 'a'
+        Write-Utf8NoBom (Join-Path $vault 'Assets\used-md.png') 'b'
+        Write-Utf8NoBom (Join-Path $vault 'Assets\used-canvas-file.pdf') 'c'
+        Write-Utf8NoBom (Join-Path $vault 'Assets\used-canvas-bg.jpg') 'd'
+        Write-Utf8NoBom (Join-Path $vault 'Assets\used-canvas-text.png') 'e'
+        Write-Utf8NoBom (Join-Path $vault 'Assets\used canvas md.pdf') 'f'
+        Write-Utf8NoBom (Join-Path $vault 'Assets\unused-one.png') ('x' * 524288)
+        Write-Utf8NoBom (Join-Path $vault 'Assets\unused-two.pdf') ('y' * 524288)
+
+        $res = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $vault)
+        Assert-True ($res.ExitCode -eq 0) "Expected exit 0, got $($res.ExitCode): $($res.Output)"
+        Assert-Contains $res.Output '[WARN] Unused attachments: 2 (1.00 MB)'
+        Assert-Contains $res.Output 'Assets/unused-one.png'
+        Assert-Contains $res.Output 'Assets/unused-two.pdf'
+        Assert-True ($res.Output.IndexOf('Board.canvas', [System.StringComparison]::Ordinal) -lt 0) 'Canvas file was falsely reported as unused attachment'
+        Assert-True ($res.Output.IndexOf('.gitignore', [System.StringComparison]::Ordinal) -lt 0) 'Dotfile was falsely reported as unused attachment'
+        Assert-True ($res.Output.IndexOf('secret.bin', [System.StringComparison]::Ordinal) -lt 0) 'Dot-directory file was falsely reported as unused attachment'
+
+        $resSkip = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $vault, '-SkipAttachments')
+        Assert-True ($resSkip.ExitCode -eq 0) "Expected exit 0 with -SkipAttachments, got $($resSkip.ExitCode): $($resSkip.Output)"
+        Assert-True ($resSkip.Output.IndexOf('Unused attachments:', [System.StringComparison]::Ordinal) -lt 0) 'Unused attachments check ran despite -SkipAttachments'
+    }
+
+    Register-Test 'VaultHealth: YAML frontmatter checks valid vs malformed and supports -SkipFrontmatter' {
+        $vault = Join-Path $tempRoot 'vault-frontmatter'
+        $validNote = @'
+---
+title: "Valid Note"
+parent: "[[Home]]"
+alt_parent: '[[Home]]'
+links: ["[[Home]]", "[[Other]]"]
+summary: |
+  Multiline text referencing [[Home]] safely.
+# comment mentioning [[Home]]
+---
+Body text.
+'@
+        $unclosedNote = @'
+---
+title: Unclosed
+Body with no closing fence.
+'@
+        $tabAndDupNote = "---`r`ntags:`r`n`t- study`r`nparent: [[Home]]`r`nrelated:`r`n  - [[Home]]`r`nflow: [`"[[Home]]`", [[Home]]]`r`nTags: duplicate`r`n---`r`nBody"
+
+        Write-Utf8NoBom (Join-Path $vault 'Home.md') '[[Valid]] [[Unclosed]] [[BadProps]]'
+        Write-Utf8NoBom (Join-Path $vault 'Valid.md') $validNote
+        Write-Utf8NoBom (Join-Path $vault 'Unclosed.md') $unclosedNote
+        Write-Utf8NoBom (Join-Path $vault 'BadProps.md') $tabAndDupNote
+
+        $res = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $vault, '-OutputFormat', 'Json')
+        Assert-True ($res.ExitCode -eq 0) "Expected exit 0, got $($res.ExitCode): $($res.Output)"
+        $data = $res.Output | ConvertFrom-Json
+        Assert-True ($data.checks.frontmatter.status -eq 'WARN') "Expected WARN frontmatter status, got $($data.checks.frontmatter.status)"
+        Assert-True ($data.checks.frontmatter.checked -eq 3) "Expected 3 notes with frontmatter checked, got $($data.checks.frontmatter.checked)"
+        $issues = @($data.checks.frontmatter.issues)
+        Assert-True (@($issues | Where-Object { $_.path -eq 'Valid.md' }).Count -eq 0) "Valid.md had false-positive frontmatter issues: $($res.Output)"
+        Assert-True (@($issues | Where-Object { $_.path -eq 'Unclosed.md' -and $_.reason -match 'unclosed' }).Count -eq 1) 'Expected unclosed fence issue on Unclosed.md'
+        Assert-True (@($issues | Where-Object { $_.path -eq 'BadProps.md' -and $_.reason -match 'tab indentation' }).Count -eq 1) 'Expected tab indentation issue on BadProps.md'
+        Assert-True (@($issues | Where-Object { $_.path -eq 'BadProps.md' -and $_.reason -match 'unquoted bare wikilink' }).Count -eq 3) "Expected 3 unquoted bare wikilink issues on BadProps.md, got $(@($issues | Where-Object { $_.path -eq 'BadProps.md' -and $_.reason -match 'unquoted bare wikilink' }).Count)"
+        Assert-True (@($issues | Where-Object { $_.path -eq 'BadProps.md' -and $_.reason -match 'duplicate top-level key' }).Count -eq 1) 'Expected duplicate top-level key issue on BadProps.md'
+
+        $resSkip = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $vault, '-SkipFrontmatter', '-OutputFormat', 'Json')
+        Assert-True ($resSkip.ExitCode -eq 0) "Expected exit 0 with -SkipFrontmatter, got $($resSkip.ExitCode)"
+        $skipData = $resSkip.Output | ConvertFrom-Json
+        Assert-True ($skipData.checks.frontmatter.status -eq 'SKIP') "Expected SKIP frontmatter status, got $($skipData.checks.frontmatter.status)"
+    }
+
+    Register-Test 'VaultHealth: ambiguous bare wikilinks warn while path-qualified links stay clean' {
+        $vault = Join-Path $tempRoot 'vault-ambiguous'
+        Write-Utf8NoBom (Join-Path $vault 'Home.md') '[[Shared]] [[Shared|Alias]] [[DirA/Shared]] [[DirB/Shared.md]] [[Unique]]'
+        Write-Utf8NoBom (Join-Path $vault 'DirA\Shared.md') 'A'
+        Write-Utf8NoBom (Join-Path $vault 'DirB\Shared.md') 'B'
+        Write-Utf8NoBom (Join-Path $vault 'Unique.md') 'U'
+
+        $res = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $vault, '-OutputFormat', 'Json')
+        Assert-True ($res.ExitCode -eq 0) "Expected exit 0, got $($res.ExitCode): $($res.Output)"
+        $data = $res.Output | ConvertFrom-Json
+        Assert-True ($data.checks.ambiguousWikilinks.status -eq 'WARN') 'Expected WARN for ambiguous wikilinks'
+        $amb = @($data.checks.ambiguousWikilinks.items)
+        Assert-True ($amb.Count -eq 2) "Expected 2 ambiguous bare links, got $($amb.Count)"
+        Assert-True (@($amb[0].matches).Count -eq 2) 'Expected 2 matching candidate notes'
+    }
+
+    Register-Test 'VaultHealth: -ReportPath writes full checklist without overwrite unless -Force, and -OutputFormat Json preserves exit codes' {
+        $vault = Join-Path $tempRoot 'vault-exports'
+        $reportFile = Join-Path $tempRoot 'reports\health-report.md'
+        Write-Utf8NoBom (Join-Path $vault '.obsidian\app.json') '{}'
+        Write-Utf8NoBom (Join-Path $vault 'Home.md') '[[Miss1]] [[Miss2]] [[Miss3]] [[Miss4]] [[Miss5]] [[Miss6]] [[Miss7]] [BadMd](gone.md) [[Dup]]'
+        Write-Utf8NoBom (Join-Path $vault 'Dir1\Dup.md') 'One'
+        Write-Utf8NoBom (Join-Path $vault 'Dir2\Dup.md') 'Two'
+        Write-Utf8NoBom (Join-Path $vault 'Orphan.md') 'Alone'
+        Write-Utf8NoBom (Join-Path $vault 'Assets\spare.png') 'img'
+
+        # First export creates full untruncated report + JSON output
+        $r1 = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $vault, '-ReportPath', $reportFile, '-OutputFormat', 'Json')
+        Assert-True ($r1.ExitCode -eq 0) "Expected exit 0, got $($r1.ExitCode): $($r1.Output)"
+        $j1 = $r1.Output | ConvertFrom-Json
+        Assert-True ($j1.overall -eq 'PASS') "Expected overall PASS, got $($j1.overall)"
+        Assert-True (@($j1.checks.wikilinks.broken).Count -eq 7) "Expected all 7 broken wikilinks in JSON, got $(@($j1.checks.wikilinks.broken).Count)"
+        Assert-True (Test-Path -LiteralPath $reportFile -PathType Leaf) 'Report file was not created'
+
+        $reportText = Get-Content -LiteralPath $reportFile -Raw -Encoding UTF8
+        Assert-Contains $reportText '# Vault Health Report'
+        Assert-Contains $reportText '- [ ] [[Home]] -> `[[Miss7]]`'
+        Assert-Contains $reportText '- [ ] [[Home]] -> `[BadMd](gone.md)`'
+        Assert-Contains $reportText '- [ ] [[Assets/spare.png]]'
+        Assert-Contains $reportText '- [ ] [[Orphan]]'
+
+        # Existing report without -Force must fail and preserve original content
+        Write-Utf8NoBom $reportFile 'DO NOT OVERWRITE'
+        $r2 = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $vault, '-ReportPath', $reportFile)
+        Assert-True ($r2.ExitCode -eq 1) "Expected exit 1 when report exists without -Force, got $($r2.ExitCode)"
+        Assert-Contains $r2.Output 'already exists'
+        Assert-Contains (Get-Content -LiteralPath $reportFile -Raw -Encoding UTF8) 'DO NOT OVERWRITE'
+
+        # Existing report with -Force overwrites cleanly
+        $r3 = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $vault, '-ReportPath', $reportFile, '-Force')
+        Assert-True ($r3.ExitCode -eq 0) "Expected exit 0 with -Force, got $($r3.ExitCode): $($r3.Output)"
+        Assert-Contains (Get-Content -LiteralPath $reportFile -Raw -Encoding UTF8) '# Vault Health Report'
+
+        # JSON mode preserves exit 1 on failure (corrupt .obsidian JSON)
+        Write-Utf8NoBom (Join-Path $vault '.obsidian\corrupt.json') '{broken'
+        $r4 = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $vault, '-OutputFormat', 'Json')
+        Assert-True ($r4.ExitCode -eq 1) "Expected exit 1 on corrupt JSON in JSON mode, got $($r4.ExitCode)"
+        $j4 = $r4.Output | ConvertFrom-Json
+        Assert-True ($j4.overall -eq 'ATTENTION') "Expected ATTENTION, got $($j4.overall)"
+        Assert-True ($j4.fails -eq 1) "Expected 1 fail, got $($j4.fails)"
+        Assert-True (@($j4.checks.obsidianJson.invalid).Count -eq 1) 'Expected corrupt.json in JSON invalid list'
+    }
+
+    Register-Test 'Drive-root D:/ normalization parity across sync, init, install-hourly-task, and Test-VaultHealth' {
         $pattern = '^[A-Za-z]:[/\\]*$'
-        foreach ($p in @($syncScript, $installTaskScript, $vaultCheckScript)) {
+        foreach ($p in @($syncScript, $initializeVaultGitScript, $installTaskScript, $vaultCheckScript, $setupScript)) {
             $text = Get-Content -LiteralPath $p -Raw -Encoding UTF8
             Assert-Contains $text $pattern "$p missing drive-root normalization regex"
         }
@@ -1251,6 +1922,7 @@ exit /b 0
         UninstallMenuScript = $uninstallMenuScript
         InstallTaskScript   = $installTaskScript
         UninstallTaskScript = $uninstallTaskScript
+        InitializeVaultGitScript = $initializeVaultGitScript
         SetupScript         = $setupScript
         PsExe               = (Get-Process -Id $PID).Path
     }
@@ -1304,6 +1976,9 @@ exit /b 0
     $setupFailed = $true
     Write-Host "[FAIL] Test suite setup error :: $($_.Exception.Message)" -ForegroundColor Red
 } finally {
+    if ($null -ne $prevInputEncoding) {
+        try { [Console]::InputEncoding = $prevInputEncoding } catch {}
+    }
     if (Test-Path -LiteralPath $tempRoot) {
         Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
