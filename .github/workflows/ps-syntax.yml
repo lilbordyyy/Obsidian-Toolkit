@@ -91,6 +91,19 @@ jobs:
             exit 1
           }
 
+      - name: Run PSScriptAnalyzer (PowerShell 7)
+        shell: pwsh
+        run: |
+          if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer)) {
+            Install-Module -Name PSScriptAnalyzer -Force -Scope CurrentUser -Repository PSGallery
+          }
+          $findings = @(Invoke-ScriptAnalyzer -Path . -Recurse -Settings .\.PSScriptAnalyzerSettings.psd1 -Severity Error,Warning)
+          if ($findings.Count -gt 0) {
+            $findings | Format-Table -AutoSize
+            exit 1
+          }
+          Write-Host "OK (PSScriptAnalyzer): 0 Error/Warning findings"
+
       - name: Run automated tests (PowerShell 7)
         shell: pwsh
         run: ./tests/Run-Tests.ps1

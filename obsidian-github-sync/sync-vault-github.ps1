@@ -494,10 +494,8 @@ try {
     if ($statusResult.ExitCode -ne 0) { throw "git status failed: $(($statusResult.Output | Out-String).Trim())" }
     $headOid = ''
     $activeBranch = ''
-    $upstream = ''
     $aheadCount = 0
     $behindCount = 0
-    $hasUpstreamAb = $false
     $dirtyCount = 0
     $unmergedCount = 0
     foreach ($line in $statusResult.Output) {
@@ -507,14 +505,11 @@ try {
             $headOid = $textLine.Substring(13).Trim()
         } elseif ($textLine.StartsWith('# branch.head ', [System.StringComparison]::Ordinal)) {
             $activeBranch = $textLine.Substring(14).Trim()
-        } elseif ($textLine.StartsWith('# branch.upstream ', [System.StringComparison]::Ordinal)) {
-            $upstream = $textLine.Substring(18).Trim()
         } elseif ($textLine.StartsWith('# branch.ab ', [System.StringComparison]::Ordinal)) {
             $abText = $textLine.Substring(12).Trim()
             if ($abText -match '^\+(\d+)\s+-(\d+)$') {
                 $aheadCount = [int]$Matches[1]
                 $behindCount = [int]$Matches[2]
-                $hasUpstreamAb = $true
             }
         } elseif (-not $textLine.StartsWith('# ', [System.StringComparison]::Ordinal)) {
             if ($textLine.StartsWith('u ', [System.StringComparison]::Ordinal)) { $unmergedCount++ }

@@ -257,8 +257,8 @@ function Split-Wikilink {
 function Get-UniqueNotePath {
     param([string]$Name)
     $base = [System.IO.Path]::GetFileNameWithoutExtension($Name)
-    $matches = @($notes | Where-Object { $_.BaseName -ieq $base })
-    if ($matches.Count -eq 1) { return $matches[0].Relative }
+    $matched = @($notes | Where-Object { $_.BaseName -ieq $base })
+    if ($matched.Count -eq 1) { return $matched[0].Relative }
     return $null
 }
 
