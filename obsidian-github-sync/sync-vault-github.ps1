@@ -792,14 +792,14 @@ try {
                 if ($SyncStrategy -eq 'Rebase') {
                     throw "Rebase conflict on $($conflictPaths -join ', '); rebase was aborted."
                 }
-                $mergeTarget = $remoteTrackingRef
-                $fetchTarget = Invoke-GitCapture -GitExe $git -GitArgs @('show-ref', '--verify', '--quiet', $remoteTrackingRef)
-                if ($fetchTarget.ExitCode -ne 0) {
-                    $fetchFallback = Invoke-GitCapture -GitExe $git -GitArgs @('rev-parse', '--verify', '--quiet', 'FETCH_HEAD')
-                    if ($fetchFallback.ExitCode -ne 0) {
+                $mergeTarget = 'FETCH_HEAD'
+                $fetchHeadCheck = Invoke-GitCapture -GitExe $git -GitArgs @('rev-parse', '--verify', '--quiet', 'FETCH_HEAD')
+                if ($fetchHeadCheck.ExitCode -ne 0) {
+                    $trackingCheck = Invoke-GitCapture -GitExe $git -GitArgs @('show-ref', '--verify', '--quiet', $remoteTrackingRef)
+                    if ($trackingCheck.ExitCode -ne 0) {
                         throw "Remote tracking ref '$targetRef' is missing after the failed rebase."
                     }
-                    $mergeTarget = 'FETCH_HEAD'
+                    $mergeTarget = $remoteTrackingRef
                 }
                 $mergeResult = Invoke-GitCapture -GitExe $git -GitArgs @('merge', '--no-commit', '--no-ff', $mergeTarget)
                 $savedConflicts = New-Object 'System.Collections.Generic.List[object]'
