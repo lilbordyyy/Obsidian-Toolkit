@@ -11,6 +11,8 @@ $installTaskScript = Join-Path $repoRoot 'obsidian-github-sync\install-hourly-ta
 $uninstallTaskScript = Join-Path $repoRoot 'obsidian-github-sync\uninstall-hourly-task.ps1'
 $initializeVaultGitScript = Join-Path $repoRoot 'obsidian-github-sync\Initialize-VaultGit.ps1'
 $setupScript = Join-Path $repoRoot 'setup.ps1'
+$commonModuleScript = Join-Path $repoRoot 'lib\ObsidianTools.Common.psm1'
+$cliScript = Join-Path $repoRoot 'obsidian-tools.ps1'
 
 $tests = New-Object 'System.Collections.Generic.List[object]'
 $hasGit = [bool](Get-Command git -ErrorAction SilentlyContinue)
@@ -48,6 +50,8 @@ $installTaskScript   = $Ctx.InstallTaskScript
 $uninstallTaskScript = $Ctx.UninstallTaskScript
 $initializeVaultGitScript = $Ctx.InitializeVaultGitScript
 $setupScript         = $Ctx.SetupScript
+$commonModuleScript  = $Ctx.CommonModuleScript
+$cliScript           = $Ctx.CliScript
 $psExe               = $Ctx.PsExe
 
 function Assert-True {
@@ -873,8 +877,8 @@ exit /b 2
     # 4. Script AST & helper checks
     # ------------------------------------------------------------
     Register-Test 'Setup & install-hourly-task preserve drive-root handling' {
-        $setupText = Get-Content -LiteralPath $setupScript -Raw -Encoding UTF8
-        Assert-Contains $setupText '^[A-Za-z]:[/\\]*$' 'setup.ps1 missing drive-root preservation regex'
+        Import-Module $commonModuleScript -Force
+        Assert-True ((Format-NormalizedPath -RawPath 'D:/') -ceq 'D:\') 'Shared module does not preserve drive roots.'
 
         $installText = Get-Content -LiteralPath $installTaskScript -Raw -Encoding UTF8
         Assert-Contains $installText '$cliVault' 'install-hourly-task.ps1 missing drive-root quote escaping'
@@ -893,6 +897,8 @@ exit /b 2
         New-Item -ItemType Directory -Force -Path $specialDir | Out-Null
         Copy-Item -LiteralPath (Join-Path $repoRoot 'Start-Setup.cmd') -Destination (Join-Path $specialDir 'Start-Setup.cmd')
         Copy-Item -LiteralPath $setupScript -Destination (Join-Path $specialDir 'setup.ps1')
+        Copy-Item -LiteralPath (Join-Path $repoRoot 'lib') -Destination (Join-Path $specialDir 'lib') -Recurse
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $specialDir 'markitdown-explorer'))) 'Isolated setup copy unexpectedly includes tool folders.'
         $launcher = Join-Path $specialDir 'Start-Setup.cmd'
         $res = Invoke-CmdLauncher -LauncherPath $launcher -StdinText '0'
         Assert-True ($res.ExitCode -eq 0) "Expected exit 0, got $($res.ExitCode). Output:`n$($res.Output)"
@@ -937,6 +943,7 @@ exit /b 2
         Assert-Contains $res.Output "[3] Older Vault ($olderVault)"
         Assert-Contains $res.Output '=== Vault Health Check'
         Assert-Contains $res.Output '=== OVERALL: PASS'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $bracketVault 'Vault Health Report.md'))) 'Option 5 saved a report without explicit confirmation.'
         Assert-True ($res.Output.IndexOf('missing-vault', [System.StringComparison]::Ordinal) -lt 0) 'Missing vault folder appeared in the picker.'
     }
 
@@ -1024,6 +1031,8 @@ exit /b 2
         New-Item -ItemType Directory -Force -Path $copiedDir | Out-Null
         $copiedSetup = Join-Path $copiedDir 'setup.ps1'
         Copy-Item -LiteralPath $setupScript -Destination $copiedSetup
+        Copy-Item -LiteralPath (Join-Path $repoRoot 'lib') -Destination (Join-Path $copiedDir 'lib') -Recurse
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $copiedDir 'markitdown-explorer'))) 'Standalone setup unexpectedly copied the tool folders.'
         $appData = Join-Path $tempRoot 'appdata-empty-status'
         New-Item -ItemType Directory -Force -Path $appData | Out-Null
         $res = Invoke-PsScript -ScriptPath $copiedSetup -EnvOverrides @{ APPDATA = $appData } -StdinText '0'
@@ -1170,6 +1179,7 @@ exit /b 2
             '6. Sync Vault Now',
             '7. View Sync Log',
             '8. Bootstrap Vault for Git Sync',
+            '9. Manage the optional otw PATH shim',
             '0. Exit'
         )) {
             Assert-Contains $res.Output $label
@@ -2194,6 +2204,163 @@ Body with no closing fence.
         Assert-True (@($j4.checks.obsidianJson.invalid).Count -eq 1) 'Expected corrupt.json in JSON invalid list'
     }
 
+    Register-Test 'Common module: exports, path roots, validation, JSON parsing, and config fallback' {
+        $loadedModule = Import-Module $commonModuleScript -Force -PassThru
+        $expectedExports = @(
+            'Format-NormalizedPath', 'Get-NormalizedLocalPath', 'Find-Git', 'Find-MarkItDown',
+            'Invoke-GitCapture', 'Invoke-GitCaptureWithUtf8OutputEncoding', 'Assert-GitRefName',
+            'Assert-TaskName', 'Test-JsonText', 'ConvertFrom-JsonCompat', 'Get-VaultDisplayName',
+            'Get-DiscoveredVaults', 'Resolve-VaultPath', 'Get-RootScheduledTask',
+            'Get-InstalledSyncTasks', 'Remove-RootScheduledTask', 'Show-DesktopNotification',
+            'Get-ObsidianToolsConfigPath', 'Get-ObsidianToolsConfigDefaults',
+            'Get-ObsidianToolsConfig', 'Save-ObsidianToolsConfig'
+        )
+        foreach ($name in $expectedExports) {
+            Assert-True ($loadedModule.ExportedFunctions.ContainsKey($name)) "Missing shared module export $name."
+        }
+        Assert-True ((Format-NormalizedPath -RawPath 'D:/') -ceq 'D:\') 'D:/ was not normalized to D:\.'
+        Assert-True ((Format-NormalizedPath -RawPath 'D:\\\\') -ceq 'D:\') 'Repeated root separators were not preserved as D:\.'
+        Assert-True ((Get-NormalizedLocalPath -Path 'D:\') -ceq 'D:\') 'Drive root was trimmed by Get-NormalizedLocalPath.'
+        Assert-True (Test-JsonText -RawText '{"a":1,"A":2}') 'Valid JSON with case-differing keys was rejected.'
+        Assert-True (-not (Test-JsonText -RawText '{broken')) 'Invalid JSON was accepted.'
+        $parsed = ConvertFrom-JsonCompat -JsonText '{"nodes":[{"file":"Assets/a.png"}]}'
+        Assert-True ($parsed.nodes.Count -eq 1) 'ConvertFrom-JsonCompat returned unexpected JSON.'
+
+        $configPath = Join-Path $tempRoot 'common-config\config.json'
+        $defaults = Get-ObsidianToolsConfig -ConfigPath $configPath
+        Assert-True ($defaults.branch -eq 'main' -and -not $defaults.frontmatter) 'Missing config did not return built-in defaults.'
+        $defaults.defaultVault = 'Configured Vault'
+        $saved = Save-ObsidianToolsConfig -Config $defaults -ConfigPath $configPath
+        Assert-True (Test-Path -LiteralPath $saved -PathType Leaf) 'Save-ObsidianToolsConfig did not write the config file.'
+        Assert-True (@(Get-ChildItem -LiteralPath (Split-Path -Parent $configPath) -Filter 'config.json.tmp.*' -File).Count -eq 0) 'Config save left a temporary file behind.'
+        $loadWarnings = ''
+        $reloaded = Get-ObsidianToolsConfig -ConfigPath $configPath -WarningVariable loadWarnings
+        $compactConfig = [System.IO.File]::ReadAllText($configPath).Replace("`r", '').Replace("`n", '').Replace(' ', '')
+        Assert-True ($reloaded['defaultVault'] -eq 'Configured Vault') "Saved config was not loaded. Keys='$($reloaded.Keys -join ',')' Value='$($reloaded['defaultVault'])' Warnings='$($loadWarnings -join ';')' JSON='$compactConfig'."
+        Write-Utf8NoBom $configPath '{broken'
+        $warningText = ''
+        $fallback = Get-ObsidianToolsConfig -ConfigPath $configPath -WarningVariable warningText
+        Assert-True ($fallback.branch -eq 'main' -and $fallback.defaultVault -eq '') 'Corrupt config did not fall back to defaults.'
+        Assert-True (-not [string]::IsNullOrWhiteSpace(($warningText -join ' '))) 'Corrupt config fallback did not warn.'
+        Write-Utf8NoBom $configPath '{"frontmatter":"yes"}'
+        $invalidWarning = ''
+        $invalidFallback = Get-ObsidianToolsConfig -ConfigPath $configPath -WarningVariable invalidWarning
+        Assert-True (-not $invalidFallback.frontmatter) 'Invalid config value did not fall back to defaults.'
+        Assert-True (-not [string]::IsNullOrWhiteSpace(($invalidWarning -join ' '))) 'Invalid config value fallback did not warn.'
+
+        foreach ($case in @(
+            @{ Name = '-bad'; Kind = 'branch'; Expected = 'Invalid branch name' },
+            @{ Name = 'bad/remote/'; Kind = 'remote'; Expected = 'Invalid remote name' }
+        )) {
+            $message = ''
+            try { [void](Assert-GitRefName -Name $case.Name -Kind $case.Kind) } catch { $message = $_.Exception.Message }
+            Assert-Contains $message $case.Expected
+        }
+        $taskError = ''
+        try { [void](Assert-TaskName -Name 'Bad\Task') } catch { $taskError = $_.Exception.Message }
+        Assert-Contains $taskError 'Invalid task name'
+    }
+
+    if ($hasGit) {
+        Register-Test 'CLI: config, status, vault-name resolution, command dispatch, and explicit overrides' {
+            Import-Module $commonModuleScript -Force
+            $configPath = Join-Path $tempRoot 'cli-config.json'
+            $appData = Join-Path $tempRoot 'cli-appdata'
+            $settingsDir = Join-Path $appData 'Obsidian'
+            $defaultVault = Join-Path $tempRoot 'cli-default-vault'
+            $namedVault = Join-Path $tempRoot 'cli-named-vault'
+            $syncVault = Join-Path $tempRoot 'cli-sync-vault'
+            $initVault = Join-Path $tempRoot 'cli-init-vault'
+            $fakeBin = Join-Path $tempRoot 'cli-fake-bin'
+            New-Item -ItemType Directory -Force -Path $settingsDir, $defaultVault, $namedVault, $syncVault, $initVault, $fakeBin | Out-Null
+            Write-Utf8NoBom (Join-Path $defaultVault '.obsidian\valid.json') '{}'
+            Write-Utf8NoBom (Join-Path $defaultVault 'Default.md') 'default vault'
+            Write-Utf8NoBom (Join-Path $namedVault '.obsidian\bad.json') '{broken'
+            Write-Utf8NoBom (Join-Path $namedVault 'Named.md') 'named vault'
+            $settings = [PSCustomObject]@{
+                vaults = [ordered]@{
+                    named = [PSCustomObject]@{ path = $namedVault; ts = 2; open = $true }
+                }
+            } | ConvertTo-Json -Depth 5 -Compress
+            Write-Utf8NoBom (Join-Path $settingsDir 'obsidian.json') $settings
+
+            $config = Get-ObsidianToolsConfig -ConfigPath $configPath
+            $config.defaultVault = $defaultVault
+            $config.frontmatter = $true
+            $config.outputDir = Join-Path $tempRoot 'cli-config-output'
+            Save-ObsidianToolsConfig -Config $config -ConfigPath $configPath | Out-Null
+
+            $setResult = Invoke-PsScript -ScriptPath $cliScript -Arguments @('config', 'set', 'branch', 'configured-branch', '-ConfigPath', $configPath)
+            Assert-True ($setResult.ExitCode -eq 0) "CLI config set failed: $($setResult.Output)"
+            Assert-Contains $setResult.Output 'Saved configuration:'
+            $setMaxResult = Invoke-PsScript -ScriptPath $cliScript -Arguments @('config', 'set', 'maxFileSizeMB', '0', '-ConfigPath', $configPath)
+            Assert-True ($setMaxResult.ExitCode -eq 0) "CLI config set maxFileSizeMB failed: $($setMaxResult.Output)"
+            $showResult = Invoke-PsScript -ScriptPath $cliScript -Arguments @('config', '-ConfigPath', $configPath)
+            Assert-True ($showResult.ExitCode -eq 0) "CLI config display failed: $($showResult.Output)"
+            Assert-Contains $showResult.Output 'configured-branch'
+
+            $statusResult = Invoke-PsScript -ScriptPath $cliScript -Arguments @('status', '-ConfigPath', $configPath) -EnvOverrides @{ APPDATA = $appData }
+            Assert-True ($statusResult.ExitCode -eq 0) "CLI status failed: $($statusResult.Output)"
+            Assert-Contains $statusResult.Output 'Default vault:'
+            Assert-Contains $statusResult.Output $defaultVault
+            Assert-Contains $statusResult.Output 'Obsidian sync tasks:'
+
+            $checkDefault = Invoke-PsScript -ScriptPath $cliScript -Arguments @('check', '-ConfigPath', $configPath) -EnvOverrides @{ APPDATA = $appData }
+            Assert-True ($checkDefault.ExitCode -eq 0) "CLI check did not use configured defaultVault: $($checkDefault.Output)"
+            Assert-Contains $checkDefault.Output '[WARN] Large files (>0 MB):'
+            $checkOverrideMax = Invoke-PsScript -ScriptPath $cliScript -Arguments @('check', '-MaxFileSizeMB', '50', '-ConfigPath', $configPath) -EnvOverrides @{ APPDATA = $appData }
+            Assert-True ($checkOverrideMax.ExitCode -eq 0) "CLI check explicit -MaxFileSizeMB override failed: $($checkOverrideMax.Output)"
+            Assert-Contains $checkOverrideMax.Output '[PASS] Large files (>50 MB): 0'
+            $checkNamed = Invoke-PsScript -ScriptPath $cliScript -Arguments @('check', '-Vault', 'cli-named-vault', '-ConfigPath', $configPath) -EnvOverrides @{ APPDATA = $appData }
+            Assert-True ($checkNamed.ExitCode -eq 1) "CLI did not resolve the named vault or report its invalid JSON: $($checkNamed.Output)"
+            Assert-Contains $checkNamed.Output 'Invalid Obsidian JSONs'
+
+            [void](Invoke-TestGit @('-C', $syncVault, 'init', '-b', 'main'))
+            [void](Invoke-TestGit @('-C', $syncVault, 'config', 'user.name', 'Test User'))
+            [void](Invoke-TestGit @('-C', $syncVault, 'config', 'user.email', 'test@example.invalid'))
+            Write-Utf8NoBom (Join-Path $syncVault 'Sync.md') 'sync cli test'
+            [void](Invoke-TestGit @('-C', $syncVault, 'add', '-A'))
+            [void](Invoke-TestGit @('-C', $syncVault, 'commit', '-m', 'seed'))
+            $bareRemote = Join-Path $tempRoot 'cli-sync-remote.git'
+            [void](Invoke-TestGit @('init', '--bare', '-b', 'main', $bareRemote))
+            [void](Invoke-TestGit @('-C', $syncVault, 'remote', 'add', 'origin', $bareRemote))
+            $syncResult = Invoke-PsScript -ScriptPath $cliScript -Arguments @('sync', '-Vault', $syncVault, '-Branch', 'main', '-ConfigPath', $configPath, '-LogPath', (Join-Path $tempRoot 'cli-sync.log'))
+            Assert-True ($syncResult.ExitCode -eq 0) "CLI sync dispatch failed: $($syncResult.Output)"
+            Assert-Contains $syncResult.Output 'Synced vault to GitHub'
+
+            $initResult = Invoke-PsScript -ScriptPath $cliScript -Arguments @('init', '-Vault', $initVault, '-Branch', 'main', '-UserName', 'CLI User', '-UserEmail', 'cli@example.invalid', '-NonInteractive', '-SkipInitialSync', '-ConfigPath', $configPath, '-LogPath', (Join-Path $tempRoot 'cli-init.log'))
+            Assert-True ($initResult.ExitCode -eq 0) "CLI init dispatch failed: $($initResult.Output)"
+            Assert-Contains $initResult.Output "Initialized the vault on branch 'main'."
+
+            $fakeConverter = @'
+@echo off
+echo Converted from CLI > "%~3"
+exit /b 0
+'@
+            Write-Utf8NoBom (Join-Path $fakeBin 'markitdown.cmd') $fakeConverter
+            $inputFile = Join-Path $tempRoot 'cli-convert.pdf'
+            Write-Utf8NoBom $inputFile 'fake pdf'
+            $convertResult = Invoke-PsScript -ScriptPath $cliScript -Arguments @('convert', '-InputPath', $inputFile, '-ConfigPath', $configPath, '-NoPopup') -EnvOverrides @{ PATH = "$fakeBin;$env:PATH" }
+            Assert-True ($convertResult.ExitCode -eq 0) "CLI convert dispatch failed: $($convertResult.Output)"
+            $configuredOutput = Join-Path $config.outputDir 'cli-convert.md'
+            Assert-True (Test-Path -LiteralPath $configuredOutput -PathType Leaf) 'CLI convert ignored configured outputDir.'
+            Assert-Contains (Get-Content -LiteralPath $configuredOutput -Raw -Encoding UTF8) 'title: "cli-convert"'
+
+            $overrideOut = Join-Path $tempRoot 'cli-explicit-output'
+            $overrideResult = Invoke-PsScript -ScriptPath $cliScript -Arguments @('convert', '-InputPath', $inputFile, '-OutputDir', $overrideOut, '-NoFrontmatter', '-NoPopup', '-ConfigPath', $configPath) -EnvOverrides @{ PATH = "$fakeBin;$env:PATH" }
+            Assert-True ($overrideResult.ExitCode -eq 0) "CLI explicit overrides failed: $($overrideResult.Output)"
+            $explicitOutput = Join-Path $overrideOut 'cli-convert.md'
+            Assert-True (Test-Path -LiteralPath $explicitOutput -PathType Leaf) 'Explicit OutputDir did not override config.'
+            Assert-True ((Get-Content -LiteralPath $explicitOutput -Raw -Encoding UTF8).IndexOf('title:', [System.StringComparison]::Ordinal) -lt 0) '-NoFrontmatter did not override config.'
+
+            $resetResult = Invoke-PsScript -ScriptPath $cliScript -Arguments @('config', 'reset', '-ConfigPath', $configPath)
+            Assert-True ($resetResult.ExitCode -eq 0) "CLI config reset failed: $($resetResult.Output)"
+            Assert-Contains $resetResult.Output 'Reset configuration:'
+            $afterReset = Get-ObsidianToolsConfig -ConfigPath $configPath
+            Assert-True ($afterReset.branch -eq 'main' -and $afterReset.defaultVault -eq '' -and $afterReset.maxFileSizeMB -eq 10) 'CLI config reset did not restore defaults.'
+        }
+    }
+
     Register-Test 'VaultHealth repair: dry run, backup, quarantine, surgical fixes, links, interactive resolution, and clean recheck' {
         $vault = Join-Path $tempRoot 'vault-repair'
         $backupDir = Join-Path $tempRoot 'repair-backups'
@@ -2307,17 +2474,114 @@ Body with no closing fence.
         Assert-True (@($data.checks.markdownLinks.broken).Count -eq 1) 'Expected the unencoded-space link to be reported as broken.'
     }
 
-    Register-Test 'Drive-root D:/ normalization parity across sync, init, install-hourly-task, and Test-VaultHealth' {
-        $pattern = '^[A-Za-z]:[/\\]*$'
-        foreach ($p in @($syncScript, $initializeVaultGitScript, $installTaskScript, $vaultCheckScript, $setupScript)) {
-            $text = Get-Content -LiteralPath $p -Raw -Encoding UTF8
-            Assert-Contains $text $pattern "$p missing drive-root normalization regex"
+    Register-Test 'CLI shim: isolated HKCU install, WhatIf, execution, and reversible uninstall' {
+        $binDir = Join-Path $tempRoot 'cli shim bin'
+        $registryPath = 'HKCU:\Software\ObsidianToolsTests\Shim_' + [guid]::NewGuid().ToString('N')
+        $whatIfBin = Join-Path $tempRoot 'cli-shim-whatif'
+        $whatIfRegistry = "$registryPath-WhatIf"
+        $dryRun = Invoke-PsScript -ScriptPath $cliScript -Arguments @('install-shim', '-BinDir', $whatIfBin, '-RegistryPath', $whatIfRegistry, '-WhatIf')
+        Assert-True ($dryRun.ExitCode -eq 0) "CLI shim -WhatIf failed: $($dryRun.Output)"
+        Assert-True (-not (Test-Path -LiteralPath $whatIfBin)) '-WhatIf created the shim directory.'
+        Assert-True (-not (Test-Path -LiteralPath $whatIfRegistry)) '-WhatIf created the registry key.'
+
+        try {
+            $install = Invoke-PsScript -ScriptPath $cliScript -Arguments @('install-shim', '-BinDir', $binDir, '-RegistryPath', $registryPath)
+            Assert-True ($install.ExitCode -eq 0) "CLI shim install failed: $($install.Output)"
+            $shimPath = Join-Path $binDir 'otw.cmd'
+            Assert-True (Test-Path -LiteralPath $shimPath -PathType Leaf) 'Shim command file was not created.'
+            $shimText = Get-Content -LiteralPath $shimPath -Raw
+            Assert-Contains $shimText '%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe'
+            $registryValue = (Get-ItemProperty -LiteralPath $registryPath -Name Path).Path
+            Assert-Contains $registryValue $binDir
+            $bytes = [System.IO.File]::ReadAllBytes($shimPath)
+            for ($i = 0; $i -lt $bytes.Length; $i++) {
+                if ($bytes[$i] -eq 0x0A) { Assert-True ($i -gt 0 -and $bytes[$i - 1] -eq 0x0D) "Shim file contains a bare LF at $i." }
+                Assert-True ($bytes[$i] -le 0x7F) "Shim file contains a non-ASCII byte at $i."
+            }
+            $cmdExe = Join-Path $env:SystemRoot 'System32\cmd.exe'
+            $run = Invoke-ProcessCapture -FileName $cmdExe -Arguments "/d /c `"`"$shimPath`" status`""
+            Assert-True ($run.ExitCode -eq 0) "Generated otw.cmd did not execute: $($run.Output)"
+            Assert-Contains $run.Output 'Git:'
+
+            $uninstallDryRun = Invoke-PsScript -ScriptPath $cliScript -Arguments @('uninstall-shim', '-BinDir', $binDir, '-RegistryPath', $registryPath, '-WhatIf')
+            Assert-True ($uninstallDryRun.ExitCode -eq 0) "CLI shim uninstall -WhatIf failed: $($uninstallDryRun.Output)"
+            Assert-True (Test-Path -LiteralPath $shimPath) 'Uninstall -WhatIf removed the shim.'
+            Assert-Contains (Get-ItemProperty -LiteralPath $registryPath -Name Path).Path $binDir
+
+            $uninstall = Invoke-PsScript -ScriptPath $cliScript -Arguments @('uninstall-shim', '-BinDir', $binDir, '-RegistryPath', $registryPath)
+            Assert-True ($uninstall.ExitCode -eq 0) "CLI shim uninstall failed: $($uninstall.Output)"
+            Assert-True (-not (Test-Path -LiteralPath $shimPath)) 'Uninstall left the shim command file behind.'
+            $remainingPath = [string](Get-ItemProperty -LiteralPath $registryPath -Name Path).Path
+            Assert-True ($remainingPath.IndexOf($binDir, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) 'Uninstall left the shim directory in PATH.'
+        } finally {
+            if (Test-Path -LiteralPath $registryPath) { Remove-Item -LiteralPath $registryPath -Recurse -Force -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $whatIfRegistry) { Remove-Item -LiteralPath $whatIfRegistry -Recurse -Force -ErrorAction SilentlyContinue }
         }
     }
 
-    Register-Test 'All .ps1 and .cmd files are pure ASCII and .cmd files use CRLF' {
-        $files = Get-ChildItem -Path $repoRoot -Recurse -File | Where-Object { $_.Extension -in '.ps1', '.cmd' }
-        Assert-True ($files.Count -gt 0) 'No .ps1 or .cmd files found'
+    Register-Test 'Setup: option 1 forwards inbox and conversion preferences; option 5 saves report on request' {
+        $appData = Join-Path $tempRoot 'setup-options-appdata'
+        $settingsDir = Join-Path $appData 'Obsidian'
+        $vault = Join-Path $tempRoot 'setup-options-vault'
+        $setupCopyDir = Join-Path $tempRoot 'setup-option1-copy'
+        $mockInstallerDir = Join-Path $setupCopyDir 'markitdown-explorer'
+        New-Item -ItemType Directory -Force -Path $settingsDir, $vault, $mockInstallerDir | Out-Null
+        Write-Utf8NoBom (Join-Path $vault '.obsidian\app.json') '{}'
+        Write-Utf8NoBom (Join-Path $vault 'Home.md') 'setup options test'
+        $settings = [PSCustomObject]@{
+            vaults = [ordered]@{
+                inbox = [PSCustomObject]@{ path = $vault; ts = 1; open = $true }
+            }
+        } | ConvertTo-Json -Depth 5 -Compress
+        Write-Utf8NoBom (Join-Path $settingsDir 'obsidian.json') $settings
+        Copy-Item -LiteralPath $setupScript -Destination (Join-Path $setupCopyDir 'setup.ps1')
+        Copy-Item -LiteralPath (Join-Path $repoRoot 'lib') -Destination (Join-Path $setupCopyDir 'lib') -Recurse
+        $mockInstaller = @'
+param([string]$OutputDir, [switch]$Frontmatter, [switch]$IncludeExtraFormats, [switch]$Recursive)
+Write-Output "MOCK_OUTPUT=$OutputDir"
+Write-Output "MOCK_FRONTMATTER=$($Frontmatter.IsPresent)"
+Write-Output "MOCK_EXTRA=$($IncludeExtraFormats.IsPresent)"
+Write-Output "MOCK_RECURSIVE=$($Recursive.IsPresent)"
+'@
+        Write-Utf8NoBom (Join-Path $mockInstallerDir 'install-context-menu.ps1') $mockInstaller
+        $option1 = Invoke-PsScript -ScriptPath (Join-Path $setupCopyDir 'setup.ps1') -EnvOverrides @{ APPDATA = $appData } -StdinText "1`n1`ny`ny`ny`n0"
+        Assert-True ($option1.ExitCode -eq 0) "Setup option 1 flow failed: $($option1.Output)"
+        Assert-Contains $option1.Output "MOCK_OUTPUT=$vault"
+        Assert-Contains $option1.Output 'MOCK_FRONTMATTER=True'
+        Assert-Contains $option1.Output 'MOCK_EXTRA=True'
+        Assert-Contains $option1.Output 'MOCK_RECURSIVE=True'
+
+        $option5 = Invoke-PsScript -ScriptPath $setupScript -EnvOverrides @{ APPDATA = $appData } -StdinText "5`n1`ny`n0"
+        Assert-True ($option5.ExitCode -eq 0) "Setup option 5 report flow failed: $($option5.Output)"
+        $reportPath = Join-Path $vault 'Vault Health Report.md'
+        Assert-True (Test-Path -LiteralPath $reportPath -PathType Leaf) 'Setup option 5 did not save its requested checklist report.'
+        Assert-Contains (Get-Content -LiteralPath $reportPath -Raw -Encoding UTF8) '# Vault Health Report'
+    }
+
+    Register-Test 'Drive-root D:/ normalization parity and shared helper ownership' {
+        Import-Module $commonModuleScript -Force
+        Assert-True ((Format-NormalizedPath -RawPath 'D:/') -ceq 'D:\') 'Format-NormalizedPath did not preserve the D:\ drive root.'
+        Assert-True ((Get-NormalizedLocalPath -Path 'D:\') -ceq 'D:\') 'Get-NormalizedLocalPath did not preserve the D:\ drive root.'
+        $helperNames = @(
+            'Format-NormalizedPath', 'Get-NormalizedLocalPath', 'Find-Git', 'Find-MarkItDown',
+            'Invoke-GitCapture', 'Invoke-GitCaptureWithUtf8OutputEncoding', 'Assert-GitRefName',
+            'Assert-TaskName', 'Test-JsonText', 'ConvertFrom-JsonCompat', 'Get-VaultDisplayName',
+            'Get-DiscoveredVaults', 'Resolve-VaultPath', 'Get-RootScheduledTask',
+            'Get-InstalledSyncTasks', 'Remove-RootScheduledTask', 'Show-DesktopNotification'
+        )
+        $toolScripts = @($setupScript, $vaultCheckScript, $syncScript, $installTaskScript, $uninstallTaskScript, $initializeVaultGitScript, $convertScript, $installMenuScript, $uninstallMenuScript, $cliScript)
+        foreach ($scriptPath in $toolScripts) {
+            $source = Get-Content -LiteralPath $scriptPath -Raw -Encoding UTF8
+            Assert-Contains $source 'ObsidianTools.Common.psm1' "$scriptPath does not import the shared module."
+            foreach ($helperName in $helperNames) {
+                Assert-True ($source -notmatch "(?m)^function\s+$([regex]::Escape($helperName))\b") "$scriptPath duplicates shared helper $helperName."
+            }
+        }
+    }
+
+    Register-Test 'All .ps1, .psm1, and .cmd files are pure ASCII and .cmd files use CRLF' {
+        $files = Get-ChildItem -Path $repoRoot -Recurse -File | Where-Object { $_.Extension -in '.ps1', '.psm1', '.cmd' }
+        Assert-True ($files.Count -gt 0) 'No PowerShell or .cmd files found'
         foreach ($file in $files) {
             $bytes = [System.IO.File]::ReadAllBytes($file.FullName)
             for ($i = 0; $i -lt $bytes.Length; $i++) {
@@ -2347,6 +2611,8 @@ Body with no closing fence.
         UninstallTaskScript = $uninstallTaskScript
         InitializeVaultGitScript = $initializeVaultGitScript
         SetupScript         = $setupScript
+        CommonModuleScript  = $commonModuleScript
+        CliScript           = $cliScript
         PsExe               = (Get-Process -Id $PID).Path
     }
 

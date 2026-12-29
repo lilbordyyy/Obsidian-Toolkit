@@ -11,85 +11,13 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-
-function Format-NormalizedPath {
-    param([string]$RawPath)
-    if ($null -eq $RawPath) { return '' }
-    $clean = $RawPath.Trim().Trim('"', "'")
-    if ($clean -match '^[A-Za-z]:[/\\]*$') {
-        return ($clean.Substring(0, 2) + '\')
-    }
-    return $clean.TrimEnd('\', '/')
-}
+Import-Module (Join-Path $PSScriptRoot '..\lib\ObsidianTools.Common.psm1') -Force
 
 function Format-YamlDoubleQuoted {
     param([string]$Value)
     if ($null -eq $Value) { return '""' }
     $escaped = $Value.Replace('\', '\\').Replace('"', '\"').Replace("`r", '\r').Replace("`n", '\n').Replace("`t", '\t')
     return "`"$escaped`""
-}
-
-function Show-DesktopNotification {
-    param(
-        [string]$Title = 'MarkItDown Converter',
-        [Parameter(Mandatory = $true)]
-        [string]$Message,
-        [switch]$IsError
-    )
-    if ($NoPopup) { return }
-
-    # Prefer zero-dependency WinRT Toast on Windows PowerShell 5.1 Desktop (non-blocking)
-    if ($PSVersionTable.PSEdition -eq 'Desktop') {
-        try {
-            $toastMgrType = [System.Type]::GetType('Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime')
-            $xmlDocType = [System.Type]::GetType('Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType=WindowsRuntime')
-            $toastType = [System.Type]::GetType('Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType=WindowsRuntime')
-            if ($null -ne $toastMgrType -and $null -ne $xmlDocType -and $null -ne $toastType) {
-                $safeTitle = [System.Security.SecurityElement]::Escape($Title)
-                $safeMsg = [System.Security.SecurityElement]::Escape($Message)
-                $toastXml = "<toast><visual><binding template=`"ToastText02`"><text id=`"1`">$safeTitle</text><text id=`"2`">$safeMsg</text></binding></visual></toast>"
-                $doc = [System.Activator]::CreateInstance($xmlDocType)
-                $doc.LoadXml($toastXml)
-                $toast = [System.Activator]::CreateInstance($toastType, @($doc))
-                $appId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
-                $notifier = $toastMgrType::CreateToastNotifier($appId)
-                $notifier.Show($toast)
-                return
-            }
-        } catch {
-            # Fall through to NotifyIcon balloon fallback
-        }
-    }
-
-    # Fallback: System.Windows.Forms.NotifyIcon balloon (works on PowerShell 7+ and Windows)
-    $notifyIcon = $null
-    try {
-        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
-        Add-Type -AssemblyName System.Drawing -ErrorAction Stop
-        $notifyIcon = New-Object System.Windows.Forms.NotifyIcon
-        $notifyIcon.Icon = if ($IsError) {
-            [System.Drawing.SystemIcons]::Error
-        } else {
-            [System.Drawing.SystemIcons]::Information
-        }
-        $notifyIcon.BalloonTipIcon = if ($IsError) {
-            [System.Windows.Forms.ToolTipIcon]::Error
-        } else {
-            [System.Windows.Forms.ToolTipIcon]::Info
-        }
-        $notifyIcon.BalloonTipTitle = $Title
-        $notifyIcon.BalloonTipText = $Message
-        $notifyIcon.Visible = $true
-        $notifyIcon.ShowBalloonTip(4000)
-        Start-Sleep -Milliseconds 1500
-    } catch {
-        # Ignore notification failures in headless sessions
-    } finally {
-        if ($null -ne $notifyIcon) {
-            try { $notifyIcon.Visible = $false } catch {}
-            $notifyIcon.Dispose()
-        }
-    }
 }
 
 function Show-ErrorPopup {
@@ -99,7 +27,7 @@ function Show-ErrorPopup {
         return
     }
     try {
-        Show-DesktopNotification -Title 'MarkItDown Converter' -Message $Message -IsError
+        Show-DesktopNotification -Title 'MarkItDown Converter' -Message $Message -IsError -NoPopup:$NoPopup
     } catch {
         Write-Error $Message
     }
@@ -256,16 +184,13 @@ try {
         if (-not (Test-Path -LiteralPath $cleanOutputDir -PathType Container)) {
             [void][System.IO.Directory]::CreateDirectory($cleanOutputDir)
         }
-        $resolvedOutputDir = (Resolve-Path -LiteralPath $cleanOutputDir).ProviderPath
-        if ($resolvedOutputDir -notmatch '^[A-Za-z]:\\$') {
-            $resolvedOutputDir = $resolvedOutputDir.TrimEnd('\', '/')
-        }
+        $resolvedOutputDir = Get-NormalizedLocalPath -Path (Resolve-Path -LiteralPath $cleanOutputDir).ProviderPath
     }
 
     if ($isFile) {
         $outFile = Convert-SingleFile -MarkItDownExe $markitdown -SourceFile $cleanInput -TargetDir $resolvedOutputDir -PerFileTimeout $TimeoutSeconds -AddFrontmatter $Frontmatter.IsPresent
         $outName = [System.IO.Path]::GetFileName($outFile)
-        Show-DesktopNotification -Message "Converted $outName"
+        Show-DesktopNotification -Message "Converted $outName" -NoPopup:$NoPopup
         exit 0
     }
 
@@ -334,7 +259,7 @@ try {
         if (-not $folderLabel) { $folderLabel = $resolvedDir }
         $emptyMsg = "No matching files found in $folderLabel"
         Write-Output $emptyMsg
-        Show-DesktopNotification -Message $emptyMsg
+        Show-DesktopNotification -Message $emptyMsg -NoPopup:$NoPopup
         exit 0
     }
 
@@ -357,12 +282,12 @@ try {
         $unit = if ($totalCount -eq 1) { 'file' } else { 'files' }
         $summary = "Converted $succeededCount/$totalCount $unit"
         Write-Output $summary
-        Show-DesktopNotification -Message $summary
+        Show-DesktopNotification -Message $summary -NoPopup:$NoPopup
         exit 0
     }
 
     $failSummary = "$succeededCount succeeded, $failedCount failed"
-    Show-DesktopNotification -Message $failSummary -IsError
+    Show-DesktopNotification -Message $failSummary -IsError -NoPopup:$NoPopup
     Write-Error ($failSummary + "`n" + ($failedDetails -join "`n"))
     exit 1
 } catch {

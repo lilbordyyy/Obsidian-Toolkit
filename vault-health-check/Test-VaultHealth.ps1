@@ -23,6 +23,7 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
+Import-Module (Join-Path $PSScriptRoot '..\lib\ObsidianTools.Common.psm1') -Force
 $fails = 0
 $warns = 0
 $runTimestamp = Get-Date -Format 'dd-MM-yyyy HH:mm'
@@ -56,57 +57,6 @@ function Exit-WithEarlyError {
     exit 1
 }
 
-function Find-Git {
-    $candidates = @(
-        'C:\Program Files\Git\cmd\git.exe',
-        'C:\Program Files (x86)\Git\cmd\git.exe',
-        (Join-Path $env:LOCALAPPDATA 'Programs\Git\cmd\git.exe')
-    )
-    foreach ($c in $candidates) {
-        if ($c -and (Test-Path -LiteralPath $c)) { return $c }
-    }
-    $cmd = Get-Command git -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
-    return $null
-}
-
-$script:JsonDocType = 'System.Text.Json.JsonDocument' -as [type]
-if ($null -eq $script:JsonDocType) {
-    $script:JsonDocType = 'System.Text.Json.JsonDocument, System.Text.Json' -as [type]
-}
-
-function Test-JsonText {
-    param([string]$RawText)
-    if ([string]::IsNullOrWhiteSpace($RawText)) { return $false }
-    $jsonDocType = $script:JsonDocType
-    if ($null -ne $jsonDocType) {
-        $doc = $null
-        try {
-            $doc = $jsonDocType::Parse($RawText)
-            return $true
-        } catch {
-            return $false
-        } finally {
-            if ($null -ne $doc) { $doc.Dispose() }
-        }
-    }
-    try {
-        ConvertFrom-Json -InputObject $RawText -ErrorAction Stop | Out-Null
-        return $true
-    } catch {
-        # Fallback for Windows PowerShell 5.1 default 2 MB limit and case-differing keys
-        try {
-            Add-Type -AssemblyName System.Web.Extensions -ErrorAction Stop
-            $serializer = New-Object System.Web.Script.Serialization.JavaScriptSerializer
-            $serializer.MaxJsonLength = [int]::MaxValue
-            $null = $serializer.DeserializeObject($RawText)
-            return $true
-        } catch {
-            return $false
-        }
-    }
-}
-
 function Get-CanvasNodeContent {
     param([string]$RawText)
     $files = New-Object 'System.Collections.Generic.List[string]'
@@ -114,81 +64,31 @@ function Get-CanvasNodeContent {
     if ([string]::IsNullOrWhiteSpace($RawText)) {
         return [PSCustomObject]@{ Files = $files; Texts = $texts }
     }
-
-    $jsonDocType = $script:JsonDocType
-    if ($null -ne $jsonDocType) {
-        $doc = $null
-        try {
-            $doc = $jsonDocType::Parse($RawText)
-            $root = $doc.RootElement
-            if ($root.ValueKind.ToString() -eq 'Object') {
-                foreach ($rootProp in $root.EnumerateObject()) {
-                    if ($rootProp.Name -ceq 'nodes' -and $rootProp.Value.ValueKind.ToString() -eq 'Array') {
-                        foreach ($node in $rootProp.Value.EnumerateArray()) {
-                            if ($node.ValueKind.ToString() -ne 'Object') { continue }
-                            foreach ($np in $node.EnumerateObject()) {
-                                if ($np.Value.ValueKind.ToString() -ne 'String') { continue }
-                                $val = $np.Value.GetString()
-                                if ([string]::IsNullOrWhiteSpace($val)) { continue }
-                                if ($np.Name -ceq 'file' -or $np.Name -ceq 'background') {
-                                    $files.Add($val)
-                                } elseif ($np.Name -ceq 'text') {
-                                    $texts.Add($val)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } catch {
-            # Ignore invalid canvas JSON during attachment reference scan
-        } finally {
-            if ($null -ne $doc) { $doc.Dispose() }
-        }
-        return [PSCustomObject]@{ Files = $files; Texts = $texts }
-    }
-
     try {
-        Add-Type -AssemblyName System.Web.Extensions -ErrorAction Stop
-        $serializer = New-Object System.Web.Script.Serialization.JavaScriptSerializer
-        $serializer.MaxJsonLength = [int]::MaxValue
-        $parsed = $serializer.DeserializeObject($RawText)
-        if ($parsed -is [System.Collections.IDictionary] -and $parsed.Contains('nodes')) {
-            $nodes = $parsed['nodes']
-            if ($nodes -is [System.Collections.IEnumerable]) {
-                foreach ($node in $nodes) {
-                    if (-not ($node -is [System.Collections.IDictionary])) { continue }
-                    foreach ($fk in @('file', 'background')) {
-                        if ($node.Contains($fk) -and $node[$fk] -is [string] -and -not [string]::IsNullOrWhiteSpace($node[$fk])) {
-                            $files.Add($node[$fk])
-                        }
-                    }
-                    if ($node.Contains('text') -and $node['text'] -is [string] -and -not [string]::IsNullOrWhiteSpace($node['text'])) {
-                        $texts.Add($node['text'])
-                    }
+        $parsed = ConvertFrom-JsonCompat -JsonText $RawText
+        $nodes = if ($parsed -is [System.Collections.IDictionary]) {
+            $parsed['nodes']
+        } elseif ($null -ne $parsed.PSObject.Properties['nodes']) {
+            $parsed.nodes
+        } else {
+            $null
+        }
+        foreach ($node in @($nodes)) {
+            if ($null -eq $node) { continue }
+            foreach ($field in @('file', 'background', 'text')) {
+                $value = if ($node -is [System.Collections.IDictionary]) {
+                    $node[$field]
+                } elseif ($null -ne $node.PSObject.Properties[$field]) {
+                    $node.$field
+                } else {
+                    $null
                 }
+                if (-not ($value -is [string]) -or [string]::IsNullOrWhiteSpace($value)) { continue }
+                if ($field -eq 'text') { $texts.Add($value) } else { $files.Add($value) }
             }
         }
     } catch {
-        # Fallback to ConvertFrom-Json if System.Web.Extensions is unavailable
-        try {
-            $obj = ConvertFrom-Json -InputObject $RawText -ErrorAction Stop
-            if ($null -ne $obj -and $null -ne $obj.nodes) {
-                foreach ($node in $obj.nodes) {
-                    if ($node.PSObject.Properties['file'] -and $node.file -is [string] -and -not [string]::IsNullOrWhiteSpace($node.file)) {
-                        $files.Add($node.file)
-                    }
-                    if ($node.PSObject.Properties['background'] -and $node.background -is [string] -and -not [string]::IsNullOrWhiteSpace($node.background)) {
-                        $files.Add($node.background)
-                    }
-                    if ($node.PSObject.Properties['text'] -and $node.text -is [string] -and -not [string]::IsNullOrWhiteSpace($node.text)) {
-                        $texts.Add($node.text)
-                    }
-                }
-            }
-        } catch {
-            # Ignore invalid canvas JSON during attachment reference scan
-        }
+        return [PSCustomObject]@{ Files = $files; Texts = $texts }
     }
     return [PSCustomObject]@{ Files = $files; Texts = $texts }
 }
@@ -476,19 +376,14 @@ function Format-ObsidianLink {
     return "[[$RelPath]]"
 }
 
-if ($Branch -notmatch '^[A-Za-z0-9][A-Za-z0-9._/-]*$' -or $Branch -match '\.\.' -or $Branch.EndsWith('.') -or $Branch.EndsWith('/')) {
-    Exit-WithEarlyError "Invalid branch name '$Branch'. Allowed characters: letters, digits, ., _, /, - (must start with letter/digit, no '..', trailing '.' or '/')."
-}
-if ($Remote -notmatch '^[A-Za-z0-9][A-Za-z0-9._/-]*$' -or $Remote -match '\.\.' -or $Remote.EndsWith('.') -or $Remote.EndsWith('/')) {
-    Exit-WithEarlyError "Invalid remote name '$Remote'. Allowed characters: letters, digits, ., _, /, - (must start with letter/digit, no '..', trailing '.' or '/')."
+try {
+    [void](Assert-GitRefName -Name $Branch -Kind branch)
+    [void](Assert-GitRefName -Name $Remote -Kind remote)
+} catch {
+    Exit-WithEarlyError $_.Exception.Message
 }
 
-$cleanVault = $VaultPath.Trim().Trim('"', "'")
-if ($cleanVault -match '^[A-Za-z]:[/\\]*$') {
-    $cleanVault = $cleanVault.Substring(0, 2) + '\'
-} else {
-    $cleanVault = $cleanVault.TrimEnd('\', '/')
-}
+$cleanVault = Format-NormalizedPath -RawPath $VaultPath
 if ($BackupDir) {
     $BackupDir = $BackupDir.Trim().Trim('"', "'")
 }
@@ -515,8 +410,7 @@ if ($ReportPath) {
     }
 }
 
-$vaultRoot = (Resolve-Path -LiteralPath $cleanVault).ProviderPath
-if ($vaultRoot -notmatch '^[A-Za-z]:\\$') { $vaultRoot = $vaultRoot.TrimEnd('\', '/') }
+$vaultRoot = Get-NormalizedLocalPath -Path (Resolve-Path -LiteralPath $cleanVault).ProviderPath
 $rootPrefixLen = if ($vaultRoot.EndsWith('\')) { $vaultRoot.Length } else { $vaultRoot.Length + 1 }
 
 Write-TextLine "=== Vault Health Check ($runTimestamp) ==="
@@ -1338,14 +1232,6 @@ if ($IndexFile) {
 # 6. Optional Scheduled Tasks (exact name match, root folder; Schedule.Service COM)
 $taskChecks = New-Object 'System.Collections.Generic.List[object]'
 if ($TaskNames.Count -gt 0) {
-    $schedFolder = $null
-    try {
-        $sched = New-Object -ComObject Schedule.Service
-        $sched.Connect()
-        $schedFolder = $sched.GetFolder('\')
-    } catch {
-        $schedFolder = $null
-    }
     $stateNames = @{
         0 = 'Unknown'
         1 = 'Disabled'
@@ -1355,13 +1241,7 @@ if ($TaskNames.Count -gt 0) {
     }
     foreach ($tn in $TaskNames) {
         $t = $null
-        if ($null -ne $schedFolder) {
-            try {
-                $t = $schedFolder.GetTask($tn)
-            } catch {
-                $t = $null
-            }
-        }
+        try { $t = Get-RootScheduledTask -TaskName $tn } catch { $t = $null }
         if ($null -ne $t) {
             $stateInt = [int]$t.State
             $stateText = if ($stateNames.ContainsKey($stateInt)) { $stateNames[$stateInt] } else { $stateInt.ToString() }

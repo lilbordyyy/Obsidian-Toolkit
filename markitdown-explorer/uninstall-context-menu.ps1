@@ -5,6 +5,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSScriptRoot '..\lib\ObsidianTools.Common.psm1') -Force
 
 if ([string]::IsNullOrWhiteSpace($RegistryRoot) -or $RegistryRoot -notmatch '^HKCU:\\') {
     throw "Invalid RegistryRoot '$RegistryRoot'. Uninstalls must remain strictly user-scoped under HKCU:\."

@@ -46,6 +46,8 @@ jobs:
           $items = @(
             'Start-Setup.cmd',
             'setup.ps1',
+            'obsidian-tools.ps1',
+            'lib',
             'README.md',
             'LICENSE',
             'markitdown-explorer',

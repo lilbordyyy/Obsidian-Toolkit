@@ -20,6 +20,7 @@
 - **Zero Admin Rights:** User-scoped PowerShell scripts tested on both Windows PowerShell 5.1 and PowerShell 7+.
 - **Double-Click Setup:** Open `Start-Setup.cmd` for a clean install, uninstall, and run menu — no terminal required.
 - **Vault Setup:** Setup discovers Obsidian vaults, shows live tool and sync status, and provides Sync Now, a sync log viewer, and a guided Git setup wizard.
+- **Unified CLI:** `obsidian-tools.ps1` provides `status`, `check`, `sync`, `convert`, `init`, and configuration commands.
 - **3 Focused Tools:** File Explorer [MarkItDown](https://github.com/microsoft/markitdown) conversion, hourly Task Scheduler GitHub sync, and vault health audits with optional dry-run-first repairs.
 - **No Extra Obsidian Plugins:** Runs outside Obsidian so your vault stays lean.
 
@@ -36,12 +37,28 @@ Extract this folder into a **permanent location** (for example `C:\Tools\Obsidia
 
 | Tool | What it does |
 | :--- | :--- |
-| [`Start-Setup.cmd`](Start-Setup.cmd) / [`setup.ps1`](setup.ps1) | Double-click launcher and menu with vault discovery, live status, manual sync, log viewing, and guided Git setup. |
+| [`Start-Setup.cmd`](Start-Setup.cmd) / [`setup.ps1`](setup.ps1) | Double-click launcher and menu with vault discovery, live status, manual sync, log viewing, and guided Git setup. Option 1 configures conversion output and formats; option 5 can save a checklist report; option 9 manages the optional `otw` command. |
+| [`obsidian-tools.ps1`](obsidian-tools.ps1) | Unified command line for status, health checks, sync, conversion, Git setup, and user configuration. |
+| [`lib/`](lib/) | Shared PowerShell helpers used by the toolkit scripts. |
 | [`markitdown-explorer/`](markitdown-explorer/) | Adds a right-click option in File Explorer to convert `.pdf`, `.docx`, `.pptx`, and `.xlsx` files to Markdown using [MarkItDown](https://github.com/microsoft/markitdown). |
 | [`obsidian-github-sync/`](obsidian-github-sync/) | Backs up your vault to GitHub every hour with Task Scheduler. It checks staged files for oversized content and common secrets, supports fast-forward, rebase, and conflict-copy sync, and records sync health. |
 | [`vault-health-check/`](vault-health-check/) | Checks vault links, frontmatter, attachments, large files, and Git status. Its separate repair script previews changes first, moves unused attachments to `.trash`, and backs up applied changes. |
 
 Each folder also has its own `README.md` if you want to run a script directly.
+
+## Command Line
+
+Run commands from the extracted toolkit folder:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\obsidian-tools.ps1 status
+powershell -NoProfile -ExecutionPolicy Bypass -File .\obsidian-tools.ps1 check -Vault "My Vault"
+powershell -NoProfile -ExecutionPolicy Bypass -File .\obsidian-tools.ps1 sync -Vault "C:\Notes\My Vault"
+```
+
+`-Vault` accepts a discovered vault name or a folder path. If it is omitted, the CLI uses `defaultVault` from `%LOCALAPPDATA%\ObsidianTools\config.json`. Set defaults with `obsidian-tools.ps1 config set <key> <value>`; explicit command-line options take precedence. Use `config` to view settings or `config reset` to restore defaults. `-ConfigPath` and `OBSIDIAN_TOOLS_CONFIG` can select another config file.
+
+The `otw` PATH command is opt-in. Run `obsidian-tools.ps1 install-shim` to install it under `%LOCALAPPDATA%\ObsidianTools\bin` and add that user-scoped folder to PATH. Run `obsidian-tools.ps1 uninstall-shim` to remove the command and its PATH entry. Neither operation needs administrator rights.
 
 ## Guides
 

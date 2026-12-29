@@ -15,6 +15,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSScriptRoot '..\lib\ObsidianTools.Common.psm1') -Force
 $script:StatusWritten = $false
 $script:PreviousStatus = $null
 $script:ConsecutiveFailures = 0
@@ -52,33 +53,6 @@ function Write-SyncLog {
     }
 }
 
-function Find-Git {
-    $candidates = @(
-        'C:\Program Files\Git\cmd\git.exe',
-        'C:\Program Files (x86)\Git\cmd\git.exe',
-        (Join-Path $env:LOCALAPPDATA 'Programs\Git\cmd\git.exe')
-    )
-    foreach ($candidate in $candidates) {
-        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $candidate }
-    }
-    $command = Get-Command git -ErrorAction SilentlyContinue
-    if ($command) { return $command.Source }
-    throw 'Git not found. Install Git for Windows from https://git-scm.com/download/win'
-}
-
-function Get-NormalizedLocalPath {
-    param([string]$Path)
-    $cleaned = $Path.Trim().Replace('/', '\')
-    if ($cleaned -match '^[A-Za-z]:\\*$') {
-        return ($cleaned.Substring(0, 2) + '\')
-    }
-    $normalized = [System.IO.Path]::GetFullPath($cleaned)
-    if ($normalized -notmatch '^[A-Za-z]:\\$') {
-        $normalized = $normalized.TrimEnd('\', '/')
-    }
-    return $normalized
-}
-
 function Expand-ShortPathSegments {
     param([string]$Path)
     if ([string]::IsNullOrWhiteSpace($Path) -or $Path.IndexOf('~') -lt 0) { return $Path }
@@ -105,21 +79,6 @@ function Expand-ShortPathSegments {
         return (Get-NormalizedLocalPath -Path $built)
     } catch {
         return $Path
-    }
-}
-
-function Invoke-GitCapture {
-    param([string]$GitExe, [string[]]$GitArgs)
-    $previousPreference = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        $output = & $GitExe @GitArgs 2>&1
-        return [PSCustomObject]@{
-            ExitCode = $LASTEXITCODE
-            Output   = @($output)
-        }
-    } finally {
-        $ErrorActionPreference = $previousPreference
     }
 }
 
@@ -226,7 +185,11 @@ function Write-SyncStatus {
     try {
         $json = $record | ConvertTo-Json -Depth 4
         [System.IO.File]::WriteAllText($tempPath, $json, (New-Object System.Text.UTF8Encoding($false)))
-        Move-Item -LiteralPath $tempPath -Destination $StatusPath -Force
+        if (Test-Path -LiteralPath $StatusPath -PathType Leaf) {
+            [System.IO.File]::Replace($tempPath, $StatusPath, [NullString]::Value)
+        } else {
+            Move-Item -LiteralPath $tempPath -Destination $StatusPath -Force
+        }
         $script:StatusWritten = $true
     } finally {
         if (Test-Path -LiteralPath $tempPath -PathType Leaf) {
@@ -234,56 +197,6 @@ function Write-SyncStatus {
         }
     }
     return ($script:PreviousStatus)
-}
-
-function Show-DesktopNotification {
-    param(
-        [string]$Title,
-        [string]$Message,
-        [switch]$IsError
-    )
-    if ($NoPopup) { return }
-    if ($PSVersionTable.PSEdition -eq 'Desktop') {
-        try {
-            $toastManagerType = [System.Type]::GetType('Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime')
-            $xmlDocumentType = [System.Type]::GetType('Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType=WindowsRuntime')
-            $toastType = [System.Type]::GetType('Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType=WindowsRuntime')
-            if ($null -ne $toastManagerType -and $null -ne $xmlDocumentType -and $null -ne $toastType) {
-                $safeTitle = [System.Security.SecurityElement]::Escape($Title)
-                $safeMessage = [System.Security.SecurityElement]::Escape($Message)
-                $xml = "<toast><visual><binding template=`"ToastText02`"><text id=`"1`">$safeTitle</text><text id=`"2`">$safeMessage</text></binding></visual></toast>"
-                $document = [System.Activator]::CreateInstance($xmlDocumentType)
-                $document.LoadXml($xml)
-                $toast = [System.Activator]::CreateInstance($toastType, @($document))
-                $appId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
-                $notifier = $toastManagerType::CreateToastNotifier($appId)
-                $notifier.Show($toast)
-                return
-            }
-        } catch {
-            # NotifyIcon is the fallback when WinRT toast is unavailable.
-        }
-    }
-    $notifyIcon = $null
-    try {
-        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
-        Add-Type -AssemblyName System.Drawing -ErrorAction Stop
-        $notifyIcon = New-Object System.Windows.Forms.NotifyIcon
-        $notifyIcon.Icon = if ($IsError) { [System.Drawing.SystemIcons]::Error } else { [System.Drawing.SystemIcons]::Information }
-        $notifyIcon.BalloonTipIcon = if ($IsError) { [System.Windows.Forms.ToolTipIcon]::Error } else { [System.Windows.Forms.ToolTipIcon]::Info }
-        $notifyIcon.BalloonTipTitle = $Title
-        $notifyIcon.BalloonTipText = $Message
-        $notifyIcon.Visible = $true
-        $notifyIcon.ShowBalloonTip(4000)
-        Start-Sleep -Milliseconds 1500
-    } catch {
-        # Ignore notification failures in headless sessions.
-    } finally {
-        if ($null -ne $notifyIcon) {
-            try { $notifyIcon.Visible = $false } catch {}
-            $notifyIcon.Dispose()
-        }
-    }
 }
 
 function Complete-Sync {
@@ -300,15 +213,15 @@ function Complete-Sync {
     if ($Outcome -in @('Blocked', 'Failed')) {
         if ($previousFailureCount -eq 0 -or $previousReason -ne $ErrorReason) {
             if (-not $NotificationMessage) { $NotificationMessage = $ErrorReason }
-            Show-DesktopNotification -Title 'Obsidian vault sync failed' -Message $NotificationMessage -IsError
+            Show-DesktopNotification -Title 'Obsidian vault sync failed' -Message $NotificationMessage -IsError -NoPopup:$NoPopup
         }
     } elseif ($Outcome -eq 'ConflictCopy') {
-        Show-DesktopNotification -Title 'Obsidian sync conflicts saved' -Message $NotificationMessage -IsError
+        Show-DesktopNotification -Title 'Obsidian sync conflicts saved' -Message $NotificationMessage -IsError -NoPopup:$NoPopup
         if ($previousFailureCount -gt 0) {
-            Show-DesktopNotification -Title 'Obsidian vault sync recovered' -Message 'Vault sync is working again.'
+            Show-DesktopNotification -Title 'Obsidian vault sync recovered' -Message 'Vault sync is working again.' -NoPopup:$NoPopup
         }
     } elseif ($Outcome -in @('Success', 'NoChanges') -and $previousFailureCount -gt 0) {
-        Show-DesktopNotification -Title 'Obsidian vault sync recovered' -Message 'Vault sync is working again.'
+        Show-DesktopNotification -Title 'Obsidian vault sync recovered' -Message 'Vault sync is working again.' -NoPopup:$NoPopup
     }
 }
 

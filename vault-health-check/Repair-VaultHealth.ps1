@@ -76,7 +76,7 @@ try {
         $jsSerializer.MaxJsonLength = [int]::MaxValue
         $health = $jsSerializer.DeserializeObject($healthText)
     } catch {
-        throw "Test-VaultHealth.ps1 returned invalid JSON: $($_.Exception.Message)"
+        throw "Test-VaultHealth.ps1 returned invalid JSON: $($_.Exception.Message) | Raw prefix: $($healthText.Substring(0, [Math]::Min(240, $healthText.Length)))"
     }
 }
 if ($null -eq $health.checks) {

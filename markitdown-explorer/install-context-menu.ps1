@@ -10,6 +10,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSScriptRoot '..\lib\ObsidianTools.Common.psm1') -Force
 
 $convertScript = Join-Path $PSScriptRoot 'convert-to-markdown.ps1'
 if (-not (Test-Path -LiteralPath $convertScript)) {
@@ -35,18 +36,11 @@ if (-not [string]::IsNullOrWhiteSpace($OutputDir)) {
     if ($trimmedOut.IndexOf('"') -ge 0) {
         throw "Invalid OutputDir '$OutputDir'. Double quotes are not allowed inside the path."
     }
-    if ($trimmedOut -match '^[A-Za-z]:[/\\]*$') {
-        $trimmedOut = $trimmedOut.Substring(0, 2) + '\'
-    } else {
-        $trimmedOut = $trimmedOut.TrimEnd('\', '/')
-    }
+    $trimmedOut = Format-NormalizedPath -RawPath $trimmedOut
     if (-not (Test-Path -LiteralPath $trimmedOut -PathType Container)) {
         throw "OutputDir folder not found: $trimmedOut"
     }
-    $resolvedOutputDir = (Resolve-Path -LiteralPath $trimmedOut).ProviderPath
-    if ($resolvedOutputDir -notmatch '^[A-Za-z]:\\$') {
-        $resolvedOutputDir = $resolvedOutputDir.TrimEnd('\', '/')
-    }
+    $resolvedOutputDir = Get-NormalizedLocalPath -Path (Resolve-Path -LiteralPath $trimmedOut).ProviderPath
 }
 
 $rawExtList = New-Object 'System.Collections.Generic.List[string]'
@@ -74,14 +68,6 @@ foreach ($rawExt in $rawExtList) {
     if ($seenExt.Add($ext)) {
         $normalizedExtensions.Add($ext)
     }
-}
-
-function Find-MarkItDown {
-    $cmd = Get-Command markitdown -CommandType Application -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
-    $localExe = Join-Path $env:USERPROFILE '.local\bin\markitdown.exe'
-    if (Test-Path -LiteralPath $localExe) { return $localExe }
-    return $null
 }
 
 function Find-Uv {
