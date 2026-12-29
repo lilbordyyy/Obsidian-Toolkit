@@ -53,12 +53,16 @@ $enginePath = Join-Path $PSHOME $engineName
 if (-not (Test-Path -LiteralPath $enginePath -PathType Leaf)) {
     $enginePath = (Get-Process -Id $PID).Path
 }
+$healthArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $healthScript, '-VaultPath', $vaultRoot, '-OutputFormat', 'Json', '-SkipOrphans')
+if (-not $CleanAttachments) { $healthArgs += '-SkipAttachments' }
+if (-not $FixFrontmatter) { $healthArgs += '-SkipFrontmatter' }
+if (-not $FixLinks) { $healthArgs += '-SkipLinks' }
 $healthOutput = $null
 $healthExitCode = 0
 $prevErrPref = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
 try {
-    $healthOutput = & $enginePath -NoProfile -ExecutionPolicy Bypass -File $healthScript -VaultPath $vaultRoot -OutputFormat Json 2>&1
+    $healthOutput = & $enginePath @healthArgs 2>&1
     $healthExitCode = $LASTEXITCODE
 } finally {
     $ErrorActionPreference = $prevErrPref
@@ -257,8 +261,10 @@ function Split-Wikilink {
 function Get-UniqueNotePath {
     param([string]$Name)
     $base = [System.IO.Path]::GetFileNameWithoutExtension($Name)
-    $matched = @($notes | Where-Object { $_.BaseName -ieq $base })
-    if ($matched.Count -eq 1) { return $matched[0].Relative }
+    $matched = $null
+    if ($notesByBaseName.TryGetValue($base, [ref]$matched) -and $matched.Count -eq 1) {
+        return $matched[0]
+    }
     return $null
 }
 
@@ -266,25 +272,43 @@ $plannedMoves = New-Object 'System.Collections.Generic.List[object]'
 $plannedEdits = New-Object 'System.Collections.Generic.Dictionary[string, object]' ([System.StringComparer]::OrdinalIgnoreCase)
 $fileStack = New-Object 'System.Collections.Generic.Stack[System.IO.DirectoryInfo]'
 $fileStack.Push((New-Object System.IO.DirectoryInfo $vaultRoot))
-$allFiles = New-Object 'System.Collections.Generic.List[System.IO.FileInfo]'
 $notes = New-Object 'System.Collections.Generic.List[object]'
-while ($fileStack.Count -gt 0) {
-    $directory = $fileStack.Pop()
-    foreach ($file in $directory.EnumerateFiles()) {
-        if (($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
-        $allFiles.Add($file)
-        if ($file.Extension -ieq '.md') {
-            $notes.Add([PSCustomObject]@{
-                FullPath = $file.FullName
-                Relative = Get-RelativePath $file.FullName
-                BaseName = $file.BaseName
-            })
+$notesByBaseName = New-Object 'System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[string]]' ([System.StringComparer]::OrdinalIgnoreCase)
+$allRelPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+$allFileNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+$allRelSuffixes = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+if ($FixLinks) {
+    while ($fileStack.Count -gt 0) {
+        $directory = $fileStack.Pop()
+        foreach ($file in $directory.EnumerateFiles()) {
+            if (($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+            $rel = Get-RelativePath $file.FullName
+            [void]$allRelPaths.Add($rel)
+            [void]$allFileNames.Add($file.Name)
+            $slashIdx = $rel.IndexOf('/')
+            while ($slashIdx -ge 0) {
+                [void]$allRelSuffixes.Add($rel.Substring($slashIdx + 1))
+                $slashIdx = $rel.IndexOf('/', $slashIdx + 1)
+            }
+            if ($file.Extension -ieq '.md') {
+                $notes.Add([PSCustomObject]@{
+                    FullPath = $file.FullName
+                    Relative = $rel
+                    BaseName = $file.BaseName
+                })
+                $baseList = $null
+                if (-not $notesByBaseName.TryGetValue($file.BaseName, [ref]$baseList)) {
+                    $baseList = New-Object 'System.Collections.Generic.List[string]'
+                    $notesByBaseName[$file.BaseName] = $baseList
+                }
+                $baseList.Add($rel)
+            }
         }
-    }
-    foreach ($child in $directory.EnumerateDirectories()) {
-        if ($child.Name -ieq '.git' -or $child.Name -ieq '.trash') { continue }
-        if (($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
-        $fileStack.Push($child)
+        foreach ($child in $directory.EnumerateDirectories()) {
+            if ($child.Name -ieq '.git' -or $child.Name -ieq '.trash') { continue }
+            if (($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+            $fileStack.Push($child)
+        }
     }
 }
 
@@ -294,8 +318,11 @@ if ($FixFrontmatter) {
         if ($issue.reason -ne 'tab indentation' -and $issue.reason -ne 'unquoted bare wikilink value') { continue }
         $key = [string]$issue.path
         if (-not $issuesByPath.ContainsKey($key)) { $issuesByPath[$key] = @{} }
-        if (-not $issuesByPath[$key].ContainsKey([int]$issue.line)) { $issuesByPath[$key][[int]$issue.line] = @() }
-        $issuesByPath[$key][[int]$issue.line] += [string]$issue.reason
+        $lineNum = [int]$issue.line
+        if (-not $issuesByPath[$key].ContainsKey($lineNum)) {
+            $issuesByPath[$key][$lineNum] = New-Object 'System.Collections.Generic.List[string]'
+        }
+        $issuesByPath[$key][$lineNum].Add([string]$issue.reason)
     }
     foreach ($relative in $issuesByPath.Keys) {
         $fullPath = Join-Path $vaultRoot ($relative.Replace('/', '\'))
@@ -334,18 +361,27 @@ if ($FixFrontmatter) {
 if ($FixLinks) {
     $brokenWikiBySource = @{}
     foreach ($item in @($health.checks.wikilinks.broken)) {
-        if (-not $brokenWikiBySource.ContainsKey([string]$item.source)) { $brokenWikiBySource[[string]$item.source] = @() }
-        $brokenWikiBySource[[string]$item.source] += [string]$item.link
+        $src = [string]$item.source
+        if (-not $brokenWikiBySource.ContainsKey($src)) {
+            $brokenWikiBySource[$src] = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+        }
+        [void]$brokenWikiBySource[$src].Add([string]$item.link)
     }
     $ambiguousBySource = @{}
     foreach ($item in @($health.checks.ambiguousWikilinks.items)) {
-        if (-not $ambiguousBySource.ContainsKey([string]$item.source)) { $ambiguousBySource[[string]$item.source] = @() }
-        $ambiguousBySource[[string]$item.source] += ,$item
+        $src = [string]$item.source
+        if (-not $ambiguousBySource.ContainsKey($src)) {
+            $ambiguousBySource[$src] = New-Object 'System.Collections.Generic.List[object]'
+        }
+        $ambiguousBySource[$src].Add($item)
     }
     $brokenMdBySource = @{}
     foreach ($item in @($health.checks.markdownLinks.broken)) {
-        if (-not $brokenMdBySource.ContainsKey([string]$item.source)) { $brokenMdBySource[[string]$item.source] = @() }
-        $brokenMdBySource[[string]$item.source] += [string]$item.raw
+        $src = [string]$item.source
+        if (-not $brokenMdBySource.ContainsKey($src)) {
+            $brokenMdBySource[$src] = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+        }
+        [void]$brokenMdBySource[$src].Add([string]$item.raw)
     }
 
     foreach ($note in $notes) {
@@ -362,7 +398,7 @@ if ($FixLinks) {
                 $body = $match.Groups[1].Value.Trim()
                 $parts = Split-Wikilink $body
                 $candidate = $null
-                if ($brokenWikiBySource.ContainsKey($relative) -and (@($brokenWikiBySource[$relative]) -contains $body)) {
+                if ($brokenWikiBySource.ContainsKey($relative) -and $brokenWikiBySource[$relative].Contains($body)) {
                     if ($parts.Target.IndexOf('/') -ge 0 -or $parts.Target.IndexOf('\') -ge 0) {
                         $candidate = Get-UniqueNotePath -Name $parts.Target
                     }
@@ -409,9 +445,9 @@ if ($FixLinks) {
             }
         }
         if ($hasMd) {
-            $brokenRaw = @($brokenMdBySource[$relative])
+            $brokenRawSet = $brokenMdBySource[$relative]
             foreach ($match in [regex]::Matches($masked, '(?<!\[)(!)?\[[^\[\]\r\n]*\]\((<[^>\r\n]+>|(?:[^()\r\n]|\([^()\r\n]*\))+)\)')) {
-                if ($brokenRaw -notcontains $match.Value) { continue }
+                if (-not $brokenRawSet.Contains($match.Value)) { continue }
                 $inner = $match.Groups[2].Value.Trim()
                 if ($inner.StartsWith('<', [System.StringComparison]::Ordinal)) { continue }
                 $destination = ($inner -replace '\s+(?:"[^"]*"|''[^'']*'')$', '').Trim()
@@ -446,12 +482,8 @@ if ($FixLinks) {
                     }
                 }
                 if (-not $targetExists -and -not $decoded.StartsWith('/', [System.StringComparison]::Ordinal) -and -not $decoded.StartsWith('./', [System.StringComparison]::Ordinal) -and -not $decoded.StartsWith('../', [System.StringComparison]::Ordinal)) {
-                    foreach ($vf in $allFiles) {
-                        $vfRel = Get-RelativePath $vf.FullName
-                        if ($vfRel -ieq $decoded -or $vf.Name -ieq $decoded -or $vfRel.EndsWith('/' + $decoded, [System.StringComparison]::OrdinalIgnoreCase)) {
-                            $targetExists = $true
-                            break
-                        }
+                    if ($allRelPaths.Contains($decoded) -or $allFileNames.Contains($decoded) -or $allRelSuffixes.Contains($decoded)) {
+                        $targetExists = $true
                     }
                 }
                 if (-not $targetExists) { continue }
