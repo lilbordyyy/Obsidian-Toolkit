@@ -37,26 +37,21 @@ if (-not (Test-Path -LiteralPath (Join-Path $resolvedVault '.git'))) {
 }
 
 $git = Find-Git -ThrowIfMissing
-Push-Location -LiteralPath $resolvedVault
-try {
-    $prevErr = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    $remoteUrl = (& $git remote get-url $Remote 2>$null | Out-String).Trim()
-    $userName = (& $git config user.name 2>$null | Out-String).Trim()
-    $userEmail = (& $git config user.email 2>$null | Out-String).Trim()
-    $ErrorActionPreference = $prevErr
+$remoteResult = Invoke-GitCapture -GitExe $git -GitArgs @('-C', $resolvedVault, 'remote', 'get-url', '--', $Remote)
+$remoteUrl = if ($remoteResult.ExitCode -eq 0) { ($remoteResult.Output | Out-String).Trim() } else { '' }
+$nameResult = Invoke-GitCapture -GitExe $git -GitArgs @('-C', $resolvedVault, 'config', 'user.name')
+$userName = if ($nameResult.ExitCode -eq 0) { ($nameResult.Output | Out-String).Trim() } else { '' }
+$emailResult = Invoke-GitCapture -GitExe $git -GitArgs @('-C', $resolvedVault, 'config', 'user.email')
+$userEmail = if ($emailResult.ExitCode -eq 0) { ($emailResult.Output | Out-String).Trim() } else { '' }
 
-    if (-not $remoteUrl) {
-        throw "No '$Remote' remote configured in $resolvedVault. Add one with: git remote add $Remote <repo-url>"
-    }
-    if (-not (Test-Path -LiteralPath (Join-Path $resolvedVault '.gitignore') -PathType Leaf)) {
-        Write-Warning "No .gitignore found in $resolvedVault. Add one before syncing so plugin data.json / .env / .trash/ are not pushed to GitHub."
-    }
-    if (-not $userName -or -not $userEmail) {
-        Write-Warning "Git identity is missing (user.name/user.email). Commits will fail until you run:`n  git config --global user.name `"Your Name`"`n  git config --global user.email `"you@users.noreply.github.com`""
-    }
-} finally {
-    Pop-Location
+if (-not $remoteUrl) {
+    throw "No '$Remote' remote configured in $resolvedVault. Add one with: git remote add $Remote <repo-url>"
+}
+if (-not (Test-Path -LiteralPath (Join-Path $resolvedVault '.gitignore') -PathType Leaf)) {
+    Write-Warning "No .gitignore found in $resolvedVault. Add one before syncing so plugin data.json / .env / .trash/ are not pushed to GitHub."
+}
+if (-not $userName -or -not $userEmail) {
+    Write-Warning "Git identity is missing (user.name/user.email). Commits will fail until you run:`n  git config --global user.name `"Your Name`"`n  git config --global user.email `"you@users.noreply.github.com`""
 }
 
 $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'

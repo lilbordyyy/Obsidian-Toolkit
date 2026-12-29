@@ -89,24 +89,40 @@ function Get-EffectiveBoolean {
     return $ConfiguredValue
 }
 
+function Get-RegistrySubKeyPath {
+    param([string]$Path)
+    if ($Path -match '^HKCU:\\(.+)$') {
+        return $Matches[1]
+    }
+    throw "Invalid RegistryPath '$Path'. User PATH updates must remain under HKCU:\."
+}
+
 function Get-RegistryPathValue {
     param([string]$Path)
-    if (-not (Test-Path -LiteralPath $Path)) { return '' }
-    $item = Get-ItemProperty -LiteralPath $Path -Name Path -ErrorAction SilentlyContinue
-    if ($null -eq $item -or $null -eq $item.Path) { return '' }
-    return [string]$item.Path
+    $subKeyPath = Get-RegistrySubKeyPath -Path $Path
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($subKeyPath, $false)
+    if ($null -eq $key) { return '' }
+    try {
+        $raw = $key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if ($null -eq $raw) { return '' }
+        return [string]$raw
+    } finally {
+        $key.Dispose()
+    }
 }
 
 function Set-RegistryPathValue {
     param([string]$Path, [string]$NewValue)
-    if (-not (Test-Path -LiteralPath $Path)) {
-        New-Item -Path $Path -Force | Out-Null
-    }
-    $existing = Get-ItemProperty -LiteralPath $Path -Name Path -ErrorAction SilentlyContinue
-    if ($null -ne $existing -and $null -ne $existing.Path) {
-        Set-ItemProperty -LiteralPath $Path -Name Path -Value $NewValue
-    } else {
-        New-ItemProperty -LiteralPath $Path -Name Path -PropertyType ExpandString -Value $NewValue -Force | Out-Null
+    $subKeyPath = Get-RegistrySubKeyPath -Path $Path
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($subKeyPath, $true)
+    try {
+        $valueKind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+        if ($null -ne $key.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)) {
+            $valueKind = $key.GetValueKind('Path')
+        }
+        $key.SetValue('Path', $NewValue, $valueKind)
+    } finally {
+        $key.Dispose()
     }
 }
 
@@ -129,11 +145,20 @@ function Invoke-InstallShim {
     $directory = Get-ShimDirectory
     $shimPath = Join-Path $directory 'otw.cmd'
     $cliPath = Join-Path $PSScriptRoot 'obsidian-tools.ps1'
-    $commandText = @(
-        '@echo off'
+    if ($cliPath -match '[\r\n"]') {
+        throw "Invalid toolkit script path '$cliPath'. Quotes and newlines are not allowed in the otw shim."
+    }
+    $hasNonAscii = $false
+    foreach ($ch in $cliPath.ToCharArray()) {
+        if ([int]$ch -gt 127) { $hasNonAscii = $true; break }
+    }
+    $cmdCliPath = $cliPath.Replace('%', '%%')
+    $headerLines = @('@echo off')
+    if ($hasNonAscii) { $headerLines += 'chcp 65001 >nul' }
+    $commandLines = $headerLines + @(
         'setlocal'
         'set "PS_EXE=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"'
-        "set `"CLI_SCRIPT=$cliPath`""
+        "set `"CLI_SCRIPT=$cmdCliPath`""
         'if not exist "%CLI_SCRIPT%" ('
         '    echo ERROR: obsidian-tools.ps1 was not found at "%CLI_SCRIPT%".'
         '    endlocal & exit /b 1'
@@ -141,7 +166,9 @@ function Invoke-InstallShim {
         '"%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%CLI_SCRIPT%" %*'
         'set "EXIT_CODE=%ERRORLEVEL%"'
         'endlocal & exit /b %EXIT_CODE%'
-    ) -join "`r`n"
+    )
+    $commandText = $commandLines -join "`r`n"
+    $encoding = if ($hasNonAscii) { New-Object System.Text.UTF8Encoding($false) } else { [System.Text.Encoding]::ASCII }
     $currentPath = Get-RegistryPathValue -Path $RegistryPath
     $pathEntries = @($currentPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     $alreadyPresent = $false
@@ -151,22 +178,28 @@ function Invoke-InstallShim {
             $alreadyPresent = $true
         }
     }
+    $wroteShim = $false
     if ($PSCmdlet.ShouldProcess($shimPath, 'Write the opt-in otw command shim')) {
         if (-not (Test-Path -LiteralPath $directory -PathType Container)) {
             [void][System.IO.Directory]::CreateDirectory($directory)
         }
-        [System.IO.File]::WriteAllText($shimPath, ($commandText + "`r`n"), [System.Text.Encoding]::ASCII)
+        [System.IO.File]::WriteAllText($shimPath, ($commandText + "`r`n"), $encoding)
+        $wroteShim = $true
     }
+    $addedPath = $false
     if (-not $alreadyPresent) {
         if ($PSCmdlet.ShouldProcess($RegistryPath, "Add '$directory' to the current user's PATH")) {
             $updatedEntries = @($pathEntries + $directory)
             Set-RegistryPathValue -Path $RegistryPath -NewValue ($updatedEntries -join ';')
+            $addedPath = $true
         }
     }
-    Write-Output "otw shim: $shimPath"
+    if ($wroteShim) {
+        Write-Output "otw shim: $shimPath"
+    }
     if ($alreadyPresent) {
         Write-Output 'User PATH already contains the shim directory.'
-    } else {
+    } elseif ($addedPath) {
         Write-Output "Added the shim directory to user PATH at $RegistryPath."
     }
 }
@@ -185,23 +218,29 @@ function Invoke-UninstallShim {
         if ([string]::Equals($cleanEntry.TrimEnd('\'), $directory.TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase)) { continue }
         $remainingEntries.Add($entry)
     }
+    $didChange = $false
     if ($remainingEntries.Count -ne @($currentPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count) {
         if ($PSCmdlet.ShouldProcess($RegistryPath, "Remove '$directory' from the current user's PATH")) {
             Set-RegistryPathValue -Path $RegistryPath -NewValue ($remainingEntries -join ';')
+            $didChange = $true
         }
     }
     if (Test-Path -LiteralPath $shimPath -PathType Leaf) {
         if ($PSCmdlet.ShouldProcess($shimPath, 'Remove the otw command shim')) {
             Remove-Item -LiteralPath $shimPath -Force
+            $didChange = $true
         }
     }
     if (Test-Path -LiteralPath $directory -PathType Container) {
         $remainingFiles = @(Get-ChildItem -LiteralPath $directory -Force)
         if ($remainingFiles.Count -eq 0 -and $PSCmdlet.ShouldProcess($directory, 'Remove the empty otw shim directory')) {
             Remove-Item -LiteralPath $directory -Force
+            $didChange = $true
         }
     }
-    Write-Output "Removed otw shim from $directory."
+    if ($didChange -or -not $WhatIfPreference) {
+        Write-Output "Removed otw shim from $directory."
+    }
 }
 
 try {
@@ -257,6 +296,7 @@ try {
                 LogPath   = if ($PSBoundParameters.ContainsKey('LogPath')) { $LogPath } else { Join-Path $env:LOCALAPPDATA 'ObsidianVaultGitSync\sync.log' }
             }
             if (Get-EffectiveBoolean -PositiveIsSet ($PSBoundParameters.ContainsKey('NoFilenames')) -NegativeIsSet ($PSBoundParameters.ContainsKey('ShowFilenames')) -ConfiguredValue ([bool]$config.noFilenames)) { $arguments.NoFilenames = $true }
+            if ($NoPopup) { $arguments.NoPopup = $true }
             Invoke-ToolkitScript -RelativePath 'obsidian-github-sync\sync-vault-github.ps1' -ScriptArguments $arguments
         }
         'convert' {
@@ -289,6 +329,8 @@ try {
             if ($PSBoundParameters.ContainsKey('RemoteUrl')) { $arguments.RemoteUrl = $RemoteUrl }
             if ($PSBoundParameters.ContainsKey('UserName')) { $arguments.UserName = $UserName }
             if ($PSBoundParameters.ContainsKey('UserEmail')) { $arguments.UserEmail = $UserEmail }
+            if ($PSBoundParameters.ContainsKey('LogPath')) { $arguments.LogPath = $LogPath }
+            if ($NoPopup) { $arguments.NoPopup = $true }
             if ($NonInteractive) { $arguments.NonInteractive = $true }
             if ($SkipInitialSync) { $arguments.SkipInitialSync = $true }
             Invoke-ToolkitScript -RelativePath 'obsidian-github-sync\Initialize-VaultGit.ps1' -ScriptArguments $arguments
@@ -315,12 +357,17 @@ try {
                 } elseif ($current -is [int]) {
                     $parsedNumber = 0
                     $minAllowed = if ($propertyName -eq 'maxFileSizeMB') { 0 } else { 1 }
-                    if (-not [int]::TryParse($propertyValue, [ref]$parsedNumber) -or $parsedNumber -lt $minAllowed) {
-                        throw "Configuration value '$propertyName' must be an integer >= $minAllowed."
+                    $maxAllowed = if ($propertyName -eq 'maxFileSizeMB') { 1048576 } else { 3600 }
+                    if (-not [int]::TryParse($propertyValue, [ref]$parsedNumber) -or $parsedNumber -lt $minAllowed -or $parsedNumber -gt $maxAllowed) {
+                        throw "Configuration value '$propertyName' must be an integer between $minAllowed and $maxAllowed."
                     }
                     $configuration[$propertyName] = $parsedNumber
                 } else {
-                    $configuration[$propertyName] = [string]$propertyValue
+                    $strVal = [string]$propertyValue
+                    if (($propertyName -eq 'branch' -or $propertyName -eq 'remote') -and -not [string]::IsNullOrWhiteSpace($strVal)) {
+                        [void](Assert-GitRefName -Name $strVal -Kind $propertyName)
+                    }
+                    $configuration[$propertyName] = $strVal
                 }
                 $savedPath = Save-ObsidianToolsConfig -Config $configuration -ConfigPath $ConfigPath
                 Write-Output "Saved configuration: $savedPath"

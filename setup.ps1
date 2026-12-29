@@ -60,13 +60,18 @@ function Write-StatusHeader {
     }
     if (Test-Path -LiteralPath $SyncStatusPath -PathType Leaf) {
         try {
-            $syncStatus = Get-Content -LiteralPath $SyncStatusPath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
-            $syncOutcome = if ($syncStatus.outcome) { $syncStatus.outcome } else { 'Unknown' }
+            $rawSyncStatus = [System.IO.File]::ReadAllText($SyncStatusPath, [System.Text.Encoding]::UTF8)
+            if (-not (Test-JsonText -RawText $rawSyncStatus)) { throw 'Invalid JSON.' }
+            $syncStatus = ConvertFrom-JsonCompat -JsonText $rawSyncStatus
+            if (-not ($syncStatus -is [System.Collections.IDictionary])) { throw 'Root is not a JSON object.' }
+            $statusKeys = @($syncStatus.Keys)
+            $syncOutcome = if (($statusKeys -contains 'outcome') -and $syncStatus['outcome']) { [string]$syncStatus['outcome'] } else { 'Unknown' }
             $syncText = "Vault sync health: $syncOutcome"
-            if ([int]$syncStatus.consecutiveFailures -gt 0) {
-                $syncText += " ($($syncStatus.consecutiveFailures) consecutive failure(s))"
+            $syncFailures = if (($statusKeys -contains 'consecutiveFailures') -and $null -ne $syncStatus['consecutiveFailures']) { [int]$syncStatus['consecutiveFailures'] } else { 0 }
+            if ($syncFailures -gt 0) {
+                $syncText += " ($syncFailures consecutive failure(s))"
             }
-            if ($syncStatus.lastErrorReason) { $syncText += " - $($syncStatus.lastErrorReason)" }
+            if (($statusKeys -contains 'lastErrorReason') -and $syncStatus['lastErrorReason']) { $syncText += " - $($syncStatus['lastErrorReason'])" }
             Write-Host $syncText
         } catch {
             Write-Host 'Vault sync health: status file is invalid' -ForegroundColor Yellow
@@ -291,11 +296,25 @@ while ($true) {
                 $scriptPath = Join-Path $PSScriptRoot 'vault-health-check\Test-VaultHealth.ps1'
                 if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { throw 'Vault health checker is not present next to setup.ps1.' }
                 $saveReport = Read-Host 'Save a Markdown checklist report into this vault? (y/N)'
+                $global:LASTEXITCODE = 0
                 if ($saveReport -match '^(?i:y|yes)$') {
                     $reportPath = Join-Path $vaultPath 'Vault Health Report.md'
-                    & $scriptPath -VaultPath $vaultPath -ReportPath $reportPath
+                    if (Test-Path -LiteralPath $reportPath -PathType Leaf) {
+                        $overwriteReport = Read-Host 'Vault Health Report.md already exists. Overwrite it? (y/N)'
+                        if ($overwriteReport -match '^(?i:y|yes)$') {
+                            & $scriptPath -VaultPath $vaultPath -ReportPath $reportPath -Force
+                        } else {
+                            Write-Host 'Report export skipped; running check without overwriting.'
+                            & $scriptPath -VaultPath $vaultPath
+                        }
+                    } else {
+                        & $scriptPath -VaultPath $vaultPath -ReportPath $reportPath
+                    }
                 } else {
                     & $scriptPath -VaultPath $vaultPath
+                }
+                if ($LASTEXITCODE -gt 1) {
+                    throw "Vault health check failed unexpectedly (exit code $LASTEXITCODE)."
                 }
                 $repairAnswer = Read-Host 'Preview optional vault repairs? (y/N)'
                 if ($repairAnswer -and $repairAnswer.Trim() -match '^[Yy]') {

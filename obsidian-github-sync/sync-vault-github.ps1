@@ -82,39 +82,58 @@ function Expand-ShortPathSegments {
     }
 }
 
-function ConvertTo-NativeArgument {
-    param([string]$Value)
-    if ($Value.Length -gt 0 -and $Value.IndexOfAny([char[]]@(' ', "`t", '"')) -lt 0) { return $Value }
-    $builder = New-Object System.Text.StringBuilder
-    [void]$builder.Append('"')
-    $slashes = 0
-    foreach ($character in $Value.ToCharArray()) {
-        if ($character -eq '\') {
-            $slashes++
-        } elseif ($character -eq '"') {
-            [void]$builder.Append('\', ($slashes * 2) + 1)
-            [void]$builder.Append('"')
-            $slashes = 0
-        } else {
-            if ($slashes -gt 0) {
-                [void]$builder.Append('\', $slashes)
-                $slashes = 0
-            }
-            [void]$builder.Append($character)
+function Get-GitHeadBlobBytes {
+    param([string]$GitExe, [string]$Vault, [string]$RelativePath)
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $GitExe
+    $startInfo.Arguments = (@('-C', $Vault, 'cat-file', '-p', "HEAD:$RelativePath") | ForEach-Object { ConvertTo-NativeArgument $_ }) -join ' '
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $process = $null
+    $stream = New-Object System.IO.MemoryStream
+    try {
+        $process = [System.Diagnostics.Process]::Start($startInfo)
+        $errorTask = $process.StandardError.ReadToEndAsync()
+        $process.StandardOutput.BaseStream.CopyTo($stream)
+        $process.WaitForExit()
+        [void]$errorTask.Result
+        if ($process.ExitCode -ne 0) {
+            return $null
         }
+        return ,$stream.ToArray()
+    } finally {
+        if ($null -ne $process) { $process.Dispose() }
+        $stream.Dispose()
     }
-    if ($slashes -gt 0) { [void]$builder.Append('\', $slashes * 2) }
-    [void]$builder.Append('"')
-    return $builder.ToString()
 }
 
 function Read-PreviousStatus {
+    param([Parameter(Mandatory = $true)][string]$ExpectedVault)
     if (-not (Test-Path -LiteralPath $StatusPath -PathType Leaf)) { return }
     try {
-        $script:PreviousStatus = Get-Content -LiteralPath $StatusPath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
-        $script:ConsecutiveFailures = [Math]::Max(0, [int]$script:PreviousStatus.consecutiveFailures)
-        $script:LastErrorReason = $script:PreviousStatus.lastErrorReason
-        $script:LastSuccessTimestamp = $script:PreviousStatus.lastSuccessTimestamp
+        $raw = [System.IO.File]::ReadAllText($StatusPath, [System.Text.Encoding]::UTF8)
+        if (-not (Test-JsonText -RawText $raw)) {
+            Write-SyncLog 'WARN: Could not read existing status file: invalid JSON.'
+            return
+        }
+        $parsed = ConvertFrom-JsonCompat -JsonText $raw
+        if (-not ($parsed -is [System.Collections.IDictionary])) {
+            Write-SyncLog 'WARN: Could not read existing status file: root is not a JSON object.'
+            return
+        }
+        $script:PreviousStatus = $parsed
+        $hasVaultPath = @($parsed.Keys) -contains 'vaultPath'
+        $statusVaultRaw = if ($hasVaultPath) { [string]$parsed['vaultPath'] } else { '' }
+        $statusVaultNorm = if ($statusVaultRaw) { Get-NormalizedLocalPath -Path $statusVaultRaw } else { '' }
+        if ($statusVaultNorm -and [string]::Equals($statusVaultNorm, $ExpectedVault, [System.StringComparison]::OrdinalIgnoreCase)) {
+            if ((@($parsed.Keys) -contains 'consecutiveFailures') -and $null -ne $parsed['consecutiveFailures']) {
+                $script:ConsecutiveFailures = [Math]::Max(0, [int]$parsed['consecutiveFailures'])
+            }
+            if (@($parsed.Keys) -contains 'lastErrorReason') { $script:LastErrorReason = $parsed['lastErrorReason'] }
+            if (@($parsed.Keys) -contains 'lastSuccessTimestamp') { $script:LastSuccessTimestamp = $parsed['lastSuccessTimestamp'] }
+        }
     } catch {
         Write-SyncLog "WARN: Could not read existing status file: $($_.Exception.Message)"
     }
@@ -242,7 +261,7 @@ function Get-StagedDiffEntries {
     param([string]$GitExe, [string]$Vault)
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
     $startInfo.FileName = $GitExe
-    $startInfo.Arguments = (@('-C', $Vault, '-c', 'core.quotepath=false', 'diff', '--cached', '--raw', '--no-renames', '-z') | ForEach-Object { ConvertTo-NativeArgument $_ }) -join ' '
+    $startInfo.Arguments = (@('-C', $Vault, '-c', 'core.quotepath=false', 'diff', '--cached', '--raw', '--no-renames', '--no-abbrev', '-z') | ForEach-Object { ConvertTo-NativeArgument $_ }) -join ' '
     $startInfo.UseShellExecute = $false
     $startInfo.CreateNoWindow = $true
     $startInfo.RedirectStandardOutput = $true
@@ -302,7 +321,24 @@ function Start-GitCatFileProcess {
     $startInfo.RedirectStandardInput = $true
     $startInfo.RedirectStandardOutput = $true
     $startInfo.RedirectStandardError = $true
-    return [System.Diagnostics.Process]::Start($startInfo)
+    # .NET Framework constructs Process.StandardInput using Console.InputEncoding;
+    # under CP65001/UTF-8 BOM consoles that prepends EF BB BF before the first OID.
+    $oldInputEncoding = $null
+    try {
+        try {
+            $oldInputEncoding = [Console]::InputEncoding
+            [Console]::InputEncoding = [System.Text.Encoding]::ASCII
+        } catch {
+            $oldInputEncoding = $null
+        }
+        $proc = [System.Diagnostics.Process]::Start($startInfo)
+        [void]$proc.StandardInput
+        return $proc
+    } finally {
+        if ($null -ne $oldInputEncoding) {
+            try { [Console]::InputEncoding = $oldInputEncoding } catch {}
+        }
+    }
 }
 
 function Test-SyncIgnoreCompiled {
@@ -361,23 +397,44 @@ function Assert-StagedSafety {
     try {
         $checkProc = Start-GitCatFileProcess -GitExe $GitExe -Vault $script:StatusVault -BatchArg '--batch-check'
         $checkErrTask = $checkProc.StandardError.ReadToEndAsync()
-        $checkIn = $checkProc.StandardInput
+        $checkInStream = $checkProc.StandardInput.BaseStream
         $checkOut = $checkProc.StandardOutput
         foreach ($item in $candidates) {
-            $checkIn.Write($item.ObjectId + "`n")
-            $checkIn.Flush()
+            $oidBytes = [System.Text.Encoding]::ASCII.GetBytes($item.ObjectId + "`n")
+            $checkInStream.Write($oidBytes, 0, $oidBytes.Length)
+            $checkInStream.Flush()
             $header = $checkOut.ReadLine()
             if ($null -eq $header) {
-                throw "Could not inspect staged file size: $($item.RelativePath) ($($checkErrTask.Result.Trim()))"
+                $checkInStream.Close()
+                if (-not $checkProc.WaitForExit(3000)) { try { $checkProc.Kill() } catch {} }
+                $errDetail = ''
+                try { $errDetail = $checkErrTask.Result.Trim() } catch {}
+                $checkProc.Dispose()
+                $checkProc = $null
+                Unstage-All -GitExe $GitExe -HasHead $HasHead
+                $detail = "Safety gate failed to inspect staged object '$($item.RelativePath)' ($errDetail)."
+                Write-SyncLog "ERROR: $detail"
+                Complete-Sync -Outcome Failed -ErrorText $detail -ErrorReason 'Safety gate: batch-check failed' -NotificationMessage "Sync failed inspecting staged file $($item.RelativePath)."
+                throw $detail
             }
             $parts = $header.Split(' ')
-            if ($parts.Length -lt 3 -or $parts[1] -ne 'blob') { continue }
+            if ($parts.Length -lt 3 -or $parts[1] -ne 'blob') {
+                $checkInStream.Close()
+                if (-not $checkProc.WaitForExit(3000)) { try { $checkProc.Kill() } catch {} }
+                $checkProc.Dispose()
+                $checkProc = $null
+                Unstage-All -GitExe $GitExe -HasHead $HasHead
+                $detail = "Safety gate failed closed for staged object '$($item.RelativePath)' (unexpected header: '$header')."
+                Write-SyncLog "ERROR: $detail"
+                Complete-Sync -Outcome Failed -ErrorText $detail -ErrorReason 'Safety gate: invalid blob response' -NotificationMessage "Sync failed validating staged file $($item.RelativePath)."
+                throw $detail
+            }
             $fileSize = [int64]$parts[2]
             $item.Size = $fileSize
             $sizeMB = $fileSize / 1MB
             if ($sizeMB -gt $MaxFileMB) {
-                $checkIn.Close()
-                $checkProc.WaitForExit()
+                $checkInStream.Close()
+                if (-not $checkProc.WaitForExit(3000)) { try { $checkProc.Kill() } catch {} }
                 $checkProc.Dispose()
                 $checkProc = $null
                 Unstage-All -GitExe $GitExe -HasHead $HasHead
@@ -391,13 +448,24 @@ function Assert-StagedSafety {
                 $textCandidates.Add($item)
             }
         }
-        $checkIn.Close()
+        $checkInStream.Close()
         $checkProc.WaitForExit()
         if ($checkProc.ExitCode -ne 0) {
             throw "Could not inspect staged file sizes: $($checkErrTask.Result.Trim())"
         }
     } finally {
-        if ($null -ne $checkProc) { $checkProc.Dispose() }
+        if ($null -ne $checkProc) {
+            try { $checkProc.StandardInput.BaseStream.Close() } catch {}
+            try {
+                if (-not $checkProc.HasExited) {
+                    if (-not $checkProc.WaitForExit(1000)) {
+                        try { $checkProc.Kill() } catch {}
+                        [void]$checkProc.WaitForExit(2000)
+                    }
+                }
+            } catch {}
+            $checkProc.Dispose()
+        }
     }
 
     if ($textCandidates.Count -eq 0) { return }
@@ -415,17 +483,38 @@ function Assert-StagedSafety {
     try {
         $batchProc = Start-GitCatFileProcess -GitExe $GitExe -Vault $script:StatusVault -BatchArg '--batch'
         $batchErrTask = $batchProc.StandardError.ReadToEndAsync()
-        $batchIn = $batchProc.StandardInput
+        $batchInStream = $batchProc.StandardInput.BaseStream
         $batchStream = $batchProc.StandardOutput.BaseStream
         foreach ($item in $textCandidates) {
-            $batchIn.Write($item.ObjectId + "`n")
-            $batchIn.Flush()
+            $oidBytes = [System.Text.Encoding]::ASCII.GetBytes($item.ObjectId + "`n")
+            $batchInStream.Write($oidBytes, 0, $oidBytes.Length)
+            $batchInStream.Flush()
             $header = Read-AsciiLineFromStream -Stream $batchStream
             if ($null -eq $header) {
-                throw "Could not read staged Git object: $($item.RelativePath) ($($batchErrTask.Result.Trim()))"
+                $batchInStream.Close()
+                if (-not $batchProc.WaitForExit(3000)) { try { $batchProc.Kill() } catch {} }
+                $errDetail = ''
+                try { $errDetail = $batchErrTask.Result.Trim() } catch {}
+                $batchProc.Dispose()
+                $batchProc = $null
+                Unstage-All -GitExe $GitExe -HasHead $HasHead
+                $detail = "Safety gate failed to read staged object '$($item.RelativePath)' ($errDetail)."
+                Write-SyncLog "ERROR: $detail"
+                Complete-Sync -Outcome Failed -ErrorText $detail -ErrorReason 'Safety gate: batch read failed' -NotificationMessage "Sync failed reading staged file $($item.RelativePath)."
+                throw $detail
             }
             $parts = $header.Split(' ')
-            if ($parts.Length -lt 3 -or $parts[1] -ne 'blob') { continue }
+            if ($parts.Length -lt 3 -or $parts[1] -ne 'blob') {
+                $batchInStream.Close()
+                if (-not $batchProc.WaitForExit(3000)) { try { $batchProc.Kill() } catch {} }
+                $batchProc.Dispose()
+                $batchProc = $null
+                Unstage-All -GitExe $GitExe -HasHead $HasHead
+                $detail = "Safety gate failed closed for staged object '$($item.RelativePath)' (unexpected header: '$header')."
+                Write-SyncLog "ERROR: $detail"
+                Complete-Sync -Outcome Failed -ErrorText $detail -ErrorReason 'Safety gate: invalid blob response' -NotificationMessage "Sync failed validating staged file $($item.RelativePath)."
+                throw $detail
+            }
             $blobSize = [int]$parts[2]
             $bytes = Read-ExactBytesFromStream -Stream $batchStream -Count $blobSize
             # Consume trailing LF emitted by git cat-file --batch
@@ -440,8 +529,8 @@ function Assert-StagedSafety {
             $text = [System.Text.Encoding]::UTF8.GetString($bytes)
             foreach ($rule in $secretRules) {
                 if ($rule.Regex.IsMatch($text)) {
-                    $batchIn.Close()
-                    $batchProc.WaitForExit()
+                    $batchInStream.Close()
+                    if (-not $batchProc.WaitForExit(3000)) { try { $batchProc.Kill() } catch {} }
                     $batchProc.Dispose()
                     $batchProc = $null
                     Unstage-All -GitExe $GitExe -HasHead $HasHead
@@ -452,21 +541,50 @@ function Assert-StagedSafety {
                 }
             }
         }
-        $batchIn.Close()
+        $batchInStream.Close()
         $batchProc.WaitForExit()
         if ($batchProc.ExitCode -ne 0) {
             throw "Could not read staged Git objects: $($batchErrTask.Result.Trim())"
         }
     } finally {
-        if ($null -ne $batchProc) { $batchProc.Dispose() }
+        if ($null -ne $batchProc) {
+            try { $batchProc.StandardInput.BaseStream.Close() } catch {}
+            try {
+                if (-not $batchProc.HasExited) {
+                    if (-not $batchProc.WaitForExit(1000)) {
+                        try { $batchProc.Kill() } catch {}
+                        [void]$batchProc.WaitForExit(2000)
+                    }
+                }
+            } catch {}
+            $batchProc.Dispose()
+        }
     }
 }
 
 function Get-ConflictPaths {
-    param([string]$GitExe)
-    $result = Invoke-GitCapture -GitExe $GitExe -GitArgs @('-c', 'core.quotepath=false', 'diff', '--name-only', '--diff-filter=U')
-    if ($result.ExitCode -ne 0) { return @() }
-    return @($result.Output | Where-Object { $_ -and $_.ToString().Trim() } | ForEach-Object { $_.ToString().Trim() })
+    param([string]$GitExe, [string]$Vault)
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $GitExe
+    $startInfo.Arguments = (@('-C', $Vault, '-c', 'core.quotepath=false', 'diff', '--name-only', '--diff-filter=U', '-z') | ForEach-Object { ConvertTo-NativeArgument $_ }) -join ' '
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $startInfo.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    $process = $null
+    try {
+        $process = [System.Diagnostics.Process]::Start($startInfo)
+        $errorTask = $process.StandardError.ReadToEndAsync()
+        $outText = $process.StandardOutput.ReadToEnd()
+        $process.WaitForExit()
+        [void]$errorTask.Result
+        if ($process.ExitCode -ne 0 -or [string]::IsNullOrEmpty($outText)) { return @() }
+        return @($outText.Split([char]0) | Where-Object { $_ -and $_.Length -gt 0 })
+    } finally {
+        if ($null -ne $process) { $process.Dispose() }
+    }
 }
 
 function Get-ConflictCopyPath {
@@ -493,7 +611,6 @@ if ($cleanVault -match '^[A-Za-z]:[/\\]*$') {
     $cleanVault = $cleanVault.TrimEnd('\', '/')
 }
 $script:StatusVault = $cleanVault
-Read-PreviousStatus
 $gitPromptWasSet = Test-Path Env:GIT_TERMINAL_PROMPT
 $oldGitPrompt = $env:GIT_TERMINAL_PROMPT
 $gcmWasSet = Test-Path Env:GCM_INTERACTIVE
@@ -514,7 +631,8 @@ try {
     $resolvedVault = (Resolve-Path -LiteralPath $cleanVault).ProviderPath
     if ($resolvedVault -notmatch '^[A-Za-z]:\\$') { $resolvedVault = $resolvedVault.TrimEnd('\', '/') }
     $script:StatusVault = $resolvedVault
-    $git = Find-Git
+    Read-PreviousStatus -ExpectedVault (Get-NormalizedLocalPath -Path $resolvedVault)
+    $git = Find-Git -ThrowIfMissing
     Push-Location -LiteralPath $resolvedVault
     $locationPushed = $true
     $env:GIT_TERMINAL_PROMPT = '0'
@@ -667,22 +785,12 @@ try {
         $needsAheadRecheck = $true
         $pullResult = Invoke-GitCapture -GitExe $git -GitArgs @('pull', '--rebase', '--autostash', '--', $Remote, $Branch)
         if ($pullResult.ExitCode -ne 0) {
-            $conflictPaths = @(Get-ConflictPaths -GitExe $git)
+            $conflictPaths = @(Get-ConflictPaths -GitExe $git -Vault $resolvedVault)
             if ($conflictPaths.Count -gt 0) {
                 $abortResult = Invoke-GitCapture -GitExe $git -GitArgs @('rebase', '--abort')
                 if ($abortResult.ExitCode -ne 0) { throw 'Rebase conflicted and Git could not abort it cleanly.' }
                 if ($SyncStrategy -eq 'Rebase') {
                     throw "Rebase conflict on $($conflictPaths -join ', '); rebase was aborted."
-                }
-                $savedConflicts = New-Object 'System.Collections.Generic.List[object]'
-                foreach ($conflictPath in $conflictPaths) {
-                    $localPath = Join-Path $resolvedVault $conflictPath
-                    if (Test-Path -LiteralPath $localPath -PathType Leaf) {
-                        $savedConflicts.Add([PSCustomObject]@{
-                            RelativePath = $conflictPath
-                            Bytes = [System.IO.File]::ReadAllBytes($localPath)
-                        })
-                    }
                 }
                 $mergeTarget = $remoteTrackingRef
                 $fetchTarget = Invoke-GitCapture -GitExe $git -GitArgs @('show-ref', '--verify', '--quiet', $remoteTrackingRef)
@@ -693,35 +801,45 @@ try {
                     }
                     $mergeTarget = 'FETCH_HEAD'
                 }
-                $mergeResult = Invoke-GitCapture -GitExe $git -GitArgs @('merge', '-X', 'theirs', '--no-edit', $mergeTarget)
-                if ($mergeResult.ExitCode -ne 0) {
-                    $remainingConflicts = @(Get-ConflictPaths -GitExe $git)
-                    $resolvedTreeConflicts = $false
-                    if ($remainingConflicts.Count -gt 0 -and (Test-Path -LiteralPath (Join-Path $gitDir 'MERGE_HEAD'))) {
-                        $resolvedTreeConflicts = $true
-                        foreach ($rc in $remainingConflicts) {
-                            $inTheirs = Invoke-GitCapture -GitExe $git -GitArgs @('cat-file', '-e', "${mergeTarget}:$rc")
+                $mergeResult = Invoke-GitCapture -GitExe $git -GitArgs @('merge', '--no-commit', '--no-ff', $mergeTarget)
+                $savedConflicts = New-Object 'System.Collections.Generic.List[object]'
+                try {
+                    if ($mergeResult.ExitCode -ne 0) {
+                        $mergeConflictPaths = @(Get-ConflictPaths -GitExe $git -Vault $resolvedVault)
+                        if ($mergeConflictPaths.Count -eq 0) {
+                            throw "Conflict-copy merge failed: $(($mergeResult.Output | Out-String).Trim())"
+                        }
+                        foreach ($conflictPath in $mergeConflictPaths) {
+                            $headBytes = Get-GitHeadBlobBytes -GitExe $git -Vault $resolvedVault -RelativePath $conflictPath
+                            if ($null -ne $headBytes) {
+                                $savedConflicts.Add([PSCustomObject]@{
+                                    RelativePath = $conflictPath
+                                    Bytes        = $headBytes
+                                })
+                            }
+                            $inTheirs = Invoke-GitCapture -GitExe $git -GitArgs @('cat-file', '-e', "${mergeTarget}:$conflictPath")
                             if ($inTheirs.ExitCode -eq 0) {
-                                $coRes = Invoke-GitCapture -GitExe $git -GitArgs @('checkout', $mergeTarget, '--', $rc)
-                                if ($coRes.ExitCode -ne 0) { $resolvedTreeConflicts = $false; break }
-                                $stageRes = Invoke-GitCapture -GitExe $git -GitArgs @('add', '--', $rc)
-                                if ($stageRes.ExitCode -ne 0) { $resolvedTreeConflicts = $false; break }
+                                $coRes = Invoke-GitCapture -GitExe $git -GitArgs @('checkout', $mergeTarget, '--', $conflictPath)
+                                if ($coRes.ExitCode -ne 0) { throw "Could not checkout '$conflictPath' from '$mergeTarget'." }
+                                $stageRes = Invoke-GitCapture -GitExe $git -GitArgs @('add', '--', $conflictPath)
+                                if ($stageRes.ExitCode -ne 0) { throw "Could not stage resolved '$conflictPath'." }
                             } else {
-                                $rmRes = Invoke-GitCapture -GitExe $git -GitArgs @('rm', '-q', '--', $rc)
-                                if ($rmRes.ExitCode -ne 0) { $resolvedTreeConflicts = $false; break }
+                                $rmRes = Invoke-GitCapture -GitExe $git -GitArgs @('rm', '-q', '--', $conflictPath)
+                                if ($rmRes.ExitCode -ne 0) { throw "Could not remove deleted conflict '$conflictPath'." }
                             }
                         }
-                        if ($resolvedTreeConflicts) {
-                            $finishMerge = Invoke-GitCapture -GitExe $git -GitArgs @('commit', '--no-edit')
-                            if ($finishMerge.ExitCode -ne 0) { $resolvedTreeConflicts = $false }
+                    }
+                    if (Test-Path -LiteralPath (Join-Path $gitDir 'MERGE_HEAD')) {
+                        $finishMerge = Invoke-GitCapture -GitExe $git -GitArgs @('commit', '--no-edit')
+                        if ($finishMerge.ExitCode -ne 0) {
+                            throw "Conflict-copy merge commit failed: $(($finishMerge.Output | Out-String).Trim())"
                         }
                     }
-                    if (-not $resolvedTreeConflicts) {
-                        if (Test-Path -LiteralPath (Join-Path $gitDir 'MERGE_HEAD')) {
-                            [void](Invoke-GitCapture -GitExe $git -GitArgs @('merge', '--abort'))
-                        }
-                        throw "Conflict-copy merge failed: $(($mergeResult.Output | Out-String).Trim())"
+                } catch {
+                    if (Test-Path -LiteralPath (Join-Path $gitDir 'MERGE_HEAD')) {
+                        [void](Invoke-GitCapture -GitExe $git -GitArgs @('merge', '--abort'))
                     }
+                    throw
                 }
                 $copyPaths = New-Object 'System.Collections.Generic.List[string]'
                 foreach ($savedConflict in $savedConflicts) {

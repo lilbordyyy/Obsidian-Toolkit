@@ -144,15 +144,7 @@ function Convert-SingleFile {
 }
 
 try {
-    $cmd = Get-Command markitdown -CommandType Application -ErrorAction SilentlyContinue
-    $localBin = Join-Path $env:USERPROFILE '.local\bin\markitdown.exe'
-    $markitdown = if ($cmd) {
-        $cmd.Source
-    } elseif (Test-Path -LiteralPath $localBin) {
-        $localBin
-    } else {
-        $null
-    }
+    $markitdown = Find-MarkItDown
 
     if (-not $markitdown) {
         throw 'markitdown not found. Install it with: uv tool install "markitdown[pdf,docx,pptx,xlsx]"'
