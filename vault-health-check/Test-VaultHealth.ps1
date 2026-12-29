@@ -996,6 +996,7 @@ if ($needContentScan) {
                 if ($rawDest.Length -eq 0) { continue }
                 if ($rawDest.StartsWith('#', $ord)) { continue }
                 if ($rxExternalScheme.IsMatch($rawDest)) { continue }
+                $hasUnencodedSpaces = (-not $rawInner.StartsWith('<', $ord)) -and ($rawDest.IndexOf(' ', $ord) -ge 0)
 
                 $openBrace = $rawDest.IndexOf('{{', $ord)
                 if ($openBrace -ge 0 -and $rawDest.IndexOf('}}', $openBrace + 2, $ord) -ge 0) { continue }
@@ -1038,6 +1039,14 @@ if ($needContentScan) {
                             })
                         }
                     } else {
+                        if ($RecordLinkFindings -and $hasUnencodedSpaces) {
+                            $brokenMdLinks.Add([PSCustomObject]@{
+                                Source  = $SourceRelPath
+                                Target  = $rawDest
+                                RawLink = $rawFull
+                                Display = "$SourceRelPath -> $rawFull"
+                            })
+                        }
                         if ($TrackNotes) {
                             Register-NoteRef -Target $resolvedTarget -SourceRelNoExt $SourceRelNoExt -ExactOnly $true
                         }
@@ -1049,16 +1058,40 @@ if ($needContentScan) {
                 # Plain relative path: check relative to current folder first, then vault root, then shortest-path
                 $relCandidate = Resolve-RelativeVaultPath -ParentParts $ParentParts -Target $target
                 if ($null -ne $relCandidate -and $exactVaultTargets.Contains($relCandidate)) {
+                    if ($RecordLinkFindings -and $hasUnencodedSpaces) {
+                        $brokenMdLinks.Add([PSCustomObject]@{
+                            Source  = $SourceRelPath
+                            Target  = $rawDest
+                            RawLink = $rawFull
+                            Display = "$SourceRelPath -> $rawFull"
+                        })
+                    }
                     if ($TrackNotes) {
                         Register-NoteRef -Target $relCandidate -SourceRelNoExt $SourceRelNoExt -ExactOnly $true
                     }
                     Register-AttachmentRef -Target $relCandidate -ExactOnly $true
                 } elseif ($exactVaultTargets.Contains($target)) {
+                    if ($RecordLinkFindings -and $hasUnencodedSpaces) {
+                        $brokenMdLinks.Add([PSCustomObject]@{
+                            Source  = $SourceRelPath
+                            Target  = $rawDest
+                            RawLink = $rawFull
+                            Display = "$SourceRelPath -> $rawFull"
+                        })
+                    }
                     if ($TrackNotes) {
                         Register-NoteRef -Target $target -SourceRelNoExt $SourceRelNoExt -ExactOnly $true
                     }
                     Register-AttachmentRef -Target $target -ExactOnly $true
                 } elseif ($validTargets.Contains($target)) {
+                    if ($RecordLinkFindings -and $hasUnencodedSpaces) {
+                        $brokenMdLinks.Add([PSCustomObject]@{
+                            Source  = $SourceRelPath
+                            Target  = $rawDest
+                            RawLink = $rawFull
+                            Display = "$SourceRelPath -> $rawFull"
+                        })
+                    }
                     if ($TrackNotes) {
                         Register-NoteRef -Target $target -SourceRelNoExt $SourceRelNoExt -ExactOnly $false
                     }

@@ -522,6 +522,16 @@ while ($true) {
                 $scriptPath = Join-Path $PSScriptRoot 'vault-health-check\Test-VaultHealth.ps1'
                 if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { throw 'Vault health checker is not present next to setup.ps1.' }
                 & $scriptPath -VaultPath $vaultPath
+                $repairAnswer = Read-Host 'Preview optional vault repairs? (y/N)'
+                if ($repairAnswer -and $repairAnswer.Trim() -match '^[Yy]') {
+                    $repairScript = Join-Path $PSScriptRoot 'vault-health-check\Repair-VaultHealth.ps1'
+                    if (-not (Test-Path -LiteralPath $repairScript -PathType Leaf)) { throw 'Vault repair script is not present next to setup.ps1.' }
+                    & $repairScript -VaultPath $vaultPath
+                    $applyAnswer = Read-Host 'Apply these repairs now (creates a backup ZIP first)? (y/N)'
+                    if ($applyAnswer -and $applyAnswer.Trim() -match '^[Yy]') {
+                        & $repairScript -VaultPath $vaultPath -Apply
+                    }
+                }
             }
         }
         '6' {
