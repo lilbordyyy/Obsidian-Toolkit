@@ -115,7 +115,10 @@ function Invoke-ProcessCapture {
         $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
         $stderrTask = $proc.StandardError.ReadToEndAsync()
         if ($null -ne $StdinText) {
-            $proc.StandardInput.WriteLine($StdinText)
+            # Write raw encoded bytes to BaseStream so .NET Framework's StreamWriter does not prepend a UTF-8 BOM on CP65001 runners.
+            $stdinBytes = $proc.StandardInput.Encoding.GetBytes($StdinText + [Environment]::NewLine)
+            $proc.StandardInput.BaseStream.Write($stdinBytes, 0, $stdinBytes.Length)
+            $proc.StandardInput.BaseStream.Flush()
         }
         $proc.StandardInput.Close()
         $proc.WaitForExit()
@@ -197,8 +200,21 @@ New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null
 $passed = 0
 $failed = 0
 $setupFailed = $false
+$prevInputEncoding = $null
 
 try {
+    # On UTF-8 (CP65001) consoles under Windows PowerShell 5.1, [Console]::InputEncoding
+    # defaults to UTF8Encoding(true), causing Process.Start() to emit a UTF-8 BOM into
+    # redirected StandardInput streams. Switch to BOM-less UTF-8 for the test run.
+    try {
+        $currentInputEncoding = [Console]::InputEncoding
+        if ($null -ne $currentInputEncoding -and $currentInputEncoding.CodePage -eq 65001 -and $currentInputEncoding.GetPreamble().Length -gt 0) {
+            $prevInputEncoding = $currentInputEncoding
+            [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false)
+        }
+    } catch {
+        # Headless/redirected hosts may not expose a console handle
+    }
     # ------------------------------------------------------------
     # 1. Test-VaultHealth.ps1
     # ------------------------------------------------------------
@@ -1784,6 +1800,9 @@ Body with no closing fence.
     $setupFailed = $true
     Write-Host "[FAIL] Test suite setup error :: $($_.Exception.Message)" -ForegroundColor Red
 } finally {
+    if ($null -ne $prevInputEncoding) {
+        try { [Console]::InputEncoding = $prevInputEncoding } catch {}
+    }
     if (Test-Path -LiteralPath $tempRoot) {
         Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
