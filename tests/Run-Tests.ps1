@@ -2,6 +2,7 @@ $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Path $PSScriptRoot -Parent
 $vaultCheckScript = Join-Path $repoRoot 'vault-health-check\Test-VaultHealth.ps1'
+$repairScript = Join-Path $repoRoot 'vault-health-check\Repair-VaultHealth.ps1'
 $syncScript = Join-Path $repoRoot 'obsidian-github-sync\sync-vault-github.ps1'
 $convertScript = Join-Path $repoRoot 'markitdown-explorer\convert-to-markdown.ps1'
 $installMenuScript = Join-Path $repoRoot 'markitdown-explorer\install-context-menu.ps1'
@@ -38,6 +39,7 @@ $ErrorActionPreference = 'Stop'
 $repoRoot            = $Ctx.RepoRoot
 $tempRoot            = $Ctx.TempRoot
 $vaultCheckScript    = $Ctx.VaultCheckScript
+$repairScript        = $Ctx.RepairScript
 $syncScript          = $Ctx.SyncScript
 $convertScript       = $Ctx.ConvertScript
 $installMenuScript   = $Ctx.InstallMenuScript
@@ -1885,6 +1887,119 @@ Body with no closing fence.
         Assert-True (@($j4.checks.obsidianJson.invalid).Count -eq 1) 'Expected corrupt.json in JSON invalid list'
     }
 
+    Register-Test 'VaultHealth repair: dry run, backup, quarantine, surgical fixes, links, interactive resolution, and clean recheck' {
+        $vault = Join-Path $tempRoot 'vault-repair'
+        $backupDir = Join-Path $tempRoot 'repair-backups'
+        $unicode = 'caf' + [char]0xE9
+        $frontmatter = @(
+            '---',
+            'parent: [[Topic]] # keep comment',
+            'related:',
+            '  - [[Topic]] # keep item comment',
+            'flow: [[[Topic]], [[Other]]] # keep flow comment',
+            'tags:',
+            "`t- [[Topic]]",
+            '---',
+            "Body $unicode"
+        ) -join "`r`n"
+        Write-Utf8NoBom (Join-Path $vault 'Home.md') "[Space](My Note.md) [Heading](My Note.md#My Heading) [[Old/Moved.md#Heading|Show]] [[Old/Moved\|TableAlias]] [[Twin]]`r`n``````md`r`n[IgnoreFence](My Note.md) [[Old/Moved]]`r`n```````r`n%%[IgnoreComment](My Note.md)%%"
+        Write-Utf8NoBom (Join-Path $vault 'Meta.md') $frontmatter
+        Write-Utf8NoBom (Join-Path $vault 'My Note.md') 'Space target.'
+        Write-Utf8NoBom (Join-Path $vault 'Topic.md') 'Topic.'
+        Write-Utf8NoBom (Join-Path $vault 'Other.md') 'Other.'
+        Write-Utf8NoBom (Join-Path $vault 'New\Moved.md') 'Moved note.'
+        Write-Utf8NoBom (Join-Path $vault 'DirA\Twin.md') 'First twin.'
+        Write-Utf8NoBom (Join-Path $vault 'DirB\Twin.md') 'Second twin.'
+        Write-Utf8NoBom (Join-Path $vault 'Assets\unused.png') 'unused attachment'
+        Write-Utf8NoBom (Join-Path $vault '.trash\Assets\unused.png') 'pre-existing trash item'
+
+        # Reject BackupDir inside vault
+        $badBackup = Invoke-PsScript -ScriptPath $repairScript -Arguments @('-VaultPath', $vault, '-BackupDir', (Join-Path $vault 'backups'))
+        Assert-True ($badBackup.ExitCode -ne 0) 'Expected Repair-VaultHealth to reject BackupDir inside vault.'
+        Assert-Contains $badBackup.Output 'outside the vault'
+
+        $dryRun = Invoke-PsScript -ScriptPath $repairScript -Arguments @('-VaultPath', $vault, '-BackupDir', $backupDir, '-OutputFormat', 'Json')
+        Assert-True ($dryRun.ExitCode -eq 0) "Dry-run failed: $($dryRun.Output)"
+        Assert-True ($dryRun.Output.TrimStart().StartsWith('{')) "Dry-run did not return JSON: $($dryRun.Output)"
+        $preview = $dryRun.Output | ConvertFrom-Json -ErrorAction Stop
+        Assert-True (-not $preview.applied) 'Dry-run JSON incorrectly reports applied changes.'
+        Assert-True ($preview.plannedChanges -ge 3) "Expected repair preview actions, got $($preview.plannedChanges)."
+        Assert-True (Test-Path -LiteralPath (Join-Path $vault 'Assets\unused.png') -PathType Leaf) 'Dry run moved an attachment.'
+        Assert-True (-not (Test-Path -LiteralPath $backupDir)) 'Dry run created the backup folder.'
+        Assert-Contains (Get-Content -LiteralPath (Join-Path $vault 'Home.md') -Raw -Encoding UTF8) '[Space](My Note.md)'
+        Assert-Contains (Get-Content -LiteralPath (Join-Path $vault 'Meta.md') -Raw -Encoding UTF8) 'parent: [[Topic]]'
+
+        # Apply non-interactive repairs with JSON output (verifies backup ZIP, rollback log, quarantine, surgical YAML, moved/unencoded links)
+        $apply = Invoke-PsScript -ScriptPath $repairScript -Arguments @('-VaultPath', $vault, '-Apply', '-BackupDir', $backupDir, '-OutputFormat', 'Json')
+        Assert-True ($apply.ExitCode -eq 0) "Repair apply failed: $($apply.Output)"
+        $applied = $apply.Output | ConvertFrom-Json -ErrorAction Stop
+        Assert-True $applied.applied 'Apply JSON did not report applied changes.'
+        Assert-True (Test-Path -LiteralPath $applied.backupArchive -PathType Leaf) 'Pre-repair ZIP was not created.'
+        Assert-True ((Get-Item -LiteralPath $applied.backupArchive).Length -gt 0) 'Pre-repair ZIP is empty.'
+        Assert-True (Test-Path -LiteralPath $applied.changeLog -PathType Leaf) 'Rollback change log was not created.'
+        $changeLog = Get-Content -LiteralPath $applied.changeLog -Raw -Encoding UTF8 | ConvertFrom-Json
+        Assert-True (@($changeLog.rollback.fileEdits).Count -gt 0) 'Rollback log has no file restoration data.'
+        Assert-True (@($changeLog.rollback.moves).Count -eq 1) 'Rollback log has incorrect move data.'
+        Assert-True (Test-Path -LiteralPath (Join-Path $vault '.trash\Assets\unused-1.png') -PathType Leaf) 'Attachment was not quarantined with collision-safe naming.'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $vault 'Assets\unused.png'))) 'Original attachment remains after apply.'
+        Assert-Contains (Get-Content -LiteralPath (Join-Path $vault '.trash\Assets\unused-1.png') -Raw -Encoding UTF8) 'unused attachment'
+        Assert-Contains (Get-Content -LiteralPath (Join-Path $vault '.trash\Assets\unused.png') -Raw -Encoding UTF8) 'pre-existing trash item'
+
+        # Resolve remaining ambiguous bare [[Twin]] interactively in Text mode with -NoBackup
+        $interactiveApply = Invoke-PsScript -ScriptPath $repairScript -Arguments @('-VaultPath', $vault, '-Apply', '-FixLinks', '-Interactive', '-BackupDir', $backupDir, '-NoBackup') -StdinText '2'
+        Assert-True ($interactiveApply.ExitCode -eq 0) "Interactive repair apply failed: $($interactiveApply.Output)"
+        Assert-Contains $interactiveApply.Output 'Backup skipped by -NoBackup.'
+
+        $homeText = Get-Content -LiteralPath (Join-Path $vault 'Home.md') -Raw -Encoding UTF8
+        Assert-Contains $homeText '[Space](My%20Note.md)'
+        Assert-Contains $homeText '[Heading](My%20Note.md#My%20Heading)'
+        Assert-Contains $homeText '[[New/Moved.md#Heading|Show]]'
+        Assert-Contains $homeText '[[New/Moved\|TableAlias]]'
+        Assert-Contains $homeText '[IgnoreFence](My Note.md) [[Old/Moved]]'
+        Assert-Contains $homeText '%%[IgnoreComment](My Note.md)%%'
+        Assert-True ($homeText -match '\[\[(?:DirA|DirB)/Twin\]\]') "Interactive link was not changed to an explicit path: $homeText"
+
+        $metaPath = Join-Path $vault 'Meta.md'
+        $metaBytes = [System.IO.File]::ReadAllBytes($metaPath)
+        Assert-True (-not ($metaBytes.Length -ge 3 -and $metaBytes[0] -eq 0xEF -and $metaBytes[1] -eq 0xBB -and $metaBytes[2] -eq 0xBF)) 'Frontmatter repair wrote a UTF-8 BOM.'
+        $metaText = Get-Content -LiteralPath $metaPath -Raw -Encoding UTF8
+        Assert-Contains $metaText 'parent: "[[Topic]]" # keep comment'
+        Assert-Contains $metaText '  - "[[Topic]]" # keep item comment'
+        Assert-Contains $metaText 'flow: ["[[Topic]]", "[[Other]]"] # keep flow comment'
+        Assert-Contains $metaText '  - "[[Topic]]"'
+        Assert-Contains $metaText ('Body caf' + [string][char]0xE9)
+        Assert-True ($metaText.IndexOf("`n", [System.StringComparison]::Ordinal) -ge 0) 'CRLF line endings were lost.'
+        Assert-True ([regex]::Matches($metaText, '(?<!\r)\n').Count -eq 0) 'CRLF was changed to LF.'
+
+        $recheck = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $vault, '-OutputFormat', 'Json')
+        Assert-True ($recheck.ExitCode -eq 0) "Health recheck failed: $($recheck.Output)"
+        $checked = $recheck.Output | ConvertFrom-Json
+        Assert-True (@($checked.checks.wikilinks.broken).Count -eq 0) 'Recheck still reports broken wikilinks.'
+        Assert-True (@($checked.checks.markdownLinks.broken).Count -eq 0) 'Recheck still reports broken Markdown links.'
+        Assert-True (@($checked.checks.ambiguousWikilinks.items).Count -eq 0) 'Recheck still reports ambiguous wikilinks.'
+        Assert-True (@($checked.checks.frontmatter.issues).Count -eq 0) 'Recheck still reports frontmatter issues.'
+        Assert-True (@($checked.checks.unusedAttachments.items).Count -eq 0) 'Recheck still reports unused attachments.'
+
+        # Verify LF line endings are preserved on LF-only notes
+        $lfVault = Join-Path $tempRoot 'vault-repair-lf'
+        Write-Utf8NoBom (Join-Path $lfVault 'Topic.md') 'Topic.'
+        Write-Utf8NoBom (Join-Path $lfVault 'LfNote.md') "---`nparent: [[Topic]]`n---`nBody`n"
+        $lfApply = Invoke-PsScript -ScriptPath $repairScript -Arguments @('-VaultPath', $lfVault, '-Apply', '-FixFrontmatter', '-BackupDir', $backupDir, '-NoBackup')
+        Assert-True ($lfApply.ExitCode -eq 0) "LF repair apply failed: $($lfApply.Output)"
+        $lfText = [System.IO.File]::ReadAllText((Join-Path $lfVault 'LfNote.md'), [System.Text.Encoding]::UTF8)
+        Assert-True ($lfText -eq "---`nparent: `"[[Topic]]`"`n---`nBody`n") "Expected LF endings preserved, got: $([System.Text.RegularExpressions.Regex]::Escape($lfText))"
+    }
+
+    Register-Test 'VaultHealth: unencoded spaces in existing internal Markdown links are broken' {
+        $vault = Join-Path $tempRoot 'vault-unencoded-md-space'
+        Write-Utf8NoBom (Join-Path $vault 'Home.md') '[Note](My Note.md)'
+        Write-Utf8NoBom (Join-Path $vault 'My Note.md') 'Target.'
+        $result = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $vault, '-OutputFormat', 'Json')
+        Assert-True ($result.ExitCode -eq 0) "Health check failed: $($result.Output)"
+        $data = $result.Output | ConvertFrom-Json
+        Assert-True (@($data.checks.markdownLinks.broken).Count -eq 1) 'Expected the unencoded-space link to be reported as broken.'
+    }
+
     Register-Test 'Drive-root D:/ normalization parity across sync, init, install-hourly-task, and Test-VaultHealth' {
         $pattern = '^[A-Za-z]:[/\\]*$'
         foreach ($p in @($syncScript, $initializeVaultGitScript, $installTaskScript, $vaultCheckScript, $setupScript)) {
@@ -1916,6 +2031,7 @@ Body with no closing fence.
         RepoRoot            = $repoRoot
         TempRoot            = $tempRoot
         VaultCheckScript    = $vaultCheckScript
+        RepairScript        = $repairScript
         SyncScript          = $syncScript
         ConvertScript       = $convertScript
         InstallMenuScript   = $installMenuScript

@@ -12,6 +12,7 @@ Quick PowerShell audit for any local Obsidian vault. Runs locally with no plugin
 - Large files exceeding `-MaxFileSizeMB` (default `10` MB, excludes `.git/` and `.trash/`)
 - Git branch, uncommitted changes, and `ahead / behind` against `origin/main` (if `.git` exists)
 - **Optional:** `-IndexFile` line-count cap (`-MaxIndexLines`, default `50`), `-TaskNames` scheduled task states, `-BackupDir` latest backup ZIP age (`<=36h`), and `-RequiredFiles`
+- `Repair-VaultHealth.ps1` previews or safely applies supported fixes. The checker stays read-only.
 
 ## Usage
 Basic check (works on any Obsidian vault):
@@ -39,6 +40,17 @@ powershell -ExecutionPolicy Bypass -Command "& '.\Test-VaultHealth.ps1' -VaultPa
 ```
 
 Skip individual checks with `-SkipLinks`, `-SkipOrphans`, `-SkipAttachments`, or `-SkipFrontmatter`.
+
+## Repair
+
+Preview repairs first. This does not change the vault:
+```powershell
+powershell -ExecutionPolicy Bypass -File ".\Repair-VaultHealth.ps1" -VaultPath "C:\Users\You\MyVault"
+```
+
+By default, the preview includes unused attachments, frontmatter, and broken links. To apply the fixes, pass `-Apply`. A ZIP backup and rollback change log are written outside the vault before any changes. Use `-BackupDir` to choose another backup folder, or `-NoBackup` to skip the backup. Unused attachments are moved into `.trash`; they are not deleted.
+
+Choose specific repairs with `-CleanAttachments`, `-FixFrontmatter`, or `-FixLinks`. Use `-Interactive` with `-FixLinks` to choose paths for ambiguous links. Use `-OutputFormat Json` for structured output.
 
 ## Example Output
 ```text
