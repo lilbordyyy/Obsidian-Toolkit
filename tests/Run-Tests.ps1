@@ -1273,7 +1273,7 @@ exit /b 2
             New-Item -ItemType Directory -Force -Path $vault | Out-Null
             Write-Utf8NoBom (Join-Path $vault 'large.dat') 'larger than zero'
             Write-Utf8NoBom (Join-Path $vault 'secret.key') 'ignored by recommended gitignore'
-            $args = @(
+            $scriptArgs = @(
                 '-VaultPath', $vault,
                 '-UserName', 'Test User',
                 '-UserEmail', 'test@example.invalid',
@@ -1282,13 +1282,13 @@ exit /b 2
                 '-SkipInitialSync',
                 '-LogPath', (Join-Path $tempRoot 'initialize-large.log')
             )
-            $whatIf = Invoke-PsScript -ScriptPath $initializeVaultGitScript -Arguments ($args + @('-WhatIf'))
+            $whatIf = Invoke-PsScript -ScriptPath $initializeVaultGitScript -Arguments ($scriptArgs + @('-WhatIf'))
             Assert-True ($whatIf.ExitCode -eq 0) "Initialize-VaultGit -WhatIf failed: $($whatIf.Output)"
             Assert-Contains $whatIf.Output 'What if:'
             Assert-True (-not (Test-Path -LiteralPath (Join-Path $vault '.git'))) '-WhatIf created a Git repository.'
             Assert-True (-not (Test-Path -LiteralPath (Join-Path $vault '.gitignore'))) '-WhatIf created a .gitignore.'
 
-            $res = Invoke-PsScript -ScriptPath $initializeVaultGitScript -Arguments $args
+            $res = Invoke-PsScript -ScriptPath $initializeVaultGitScript -Arguments $scriptArgs
             Assert-True ($res.ExitCode -eq 0) "Large-file scan failed: $($res.Output)"
             Assert-Contains $res.Output 'Large vault file'
             Assert-Contains $res.Output 'large.dat'
