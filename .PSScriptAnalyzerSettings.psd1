@@ -5,6 +5,7 @@
         'PSAvoidUsingEmptyCatchBlock',
         'PSReviewUnusedParameter',
         'PSUseSingularNouns',
-        'PSUseApprovedVerbs'
+        'PSUseApprovedVerbs',
+        'PSUseShouldProcessForStateChangingFunctions'
     )
 }
