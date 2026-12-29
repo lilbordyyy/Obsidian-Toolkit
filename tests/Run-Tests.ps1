@@ -154,7 +154,9 @@ function Invoke-PsScript {
     )
     $allArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ScriptPath) + $Arguments
     $argLine = ($allArgs | ForEach-Object { Format-ProcessArg $_ }) -join ' '
-    return Invoke-ProcessCapture -FileName $psExe -Arguments $argLine -EnvOverrides $EnvOverrides -StdinText $StdinText
+    $processEnv = @{ LOCALAPPDATA = (Join-Path $tempRoot 'localappdata') }
+    foreach ($key in $EnvOverrides.Keys) { $processEnv[$key] = $EnvOverrides[$key] }
+    return Invoke-ProcessCapture -FileName $psExe -Arguments $argLine -EnvOverrides $processEnv -StdinText $StdinText
 }
 
 function Invoke-CmdLauncher {
@@ -515,6 +517,262 @@ Write-Output ("AFTER_UNSET_EXISTS=" + (Test-Path Env:GCM_INTERACTIVE))
             Assert-Contains $rWtSub.Output 'ERROR:'
             Assert-Contains $rWtSub.Output 'not a Git repository root'
         }
+
+        Register-Test 'GitSync: Rebase integrates diverged non-overlapping commits and pushes' {
+            $bare = Join-Path $tempRoot 'rebase-success.git'
+            $local = Join-Path $tempRoot 'rebase-success-local'
+            $remoteWork = Join-Path $tempRoot 'rebase-success-remote'
+            $statusPath = Join-Path $tempRoot 'rebase-success-status.json'
+            [void](Invoke-TestGit @('init', '--bare', '-b', 'main', $bare))
+            [void](Invoke-TestGit @('clone', $bare, $local))
+            [void](Invoke-TestGit @('-C', $local, 'config', 'user.name', 'Test User'))
+            [void](Invoke-TestGit @('-C', $local, 'config', 'user.email', 'test@example.invalid'))
+            [void](Invoke-TestGit @('-C', $local, 'checkout', '-B', 'main'))
+            Write-Utf8NoBom (Join-Path $local 'Start.md') 'base'
+            [void](Invoke-TestGit @('-C', $local, 'add', '-A'))
+            [void](Invoke-TestGit @('-C', $local, 'commit', '-m', 'base'))
+            [void](Invoke-TestGit @('-C', $local, 'push', '-u', 'origin', 'main'))
+            [void](Invoke-TestGit @('clone', $bare, $remoteWork))
+            [void](Invoke-TestGit @('-C', $remoteWork, 'config', 'user.name', 'Remote User'))
+            [void](Invoke-TestGit @('-C', $remoteWork, 'config', 'user.email', 'remote@example.invalid'))
+            Write-Utf8NoBom (Join-Path $local 'Local.md') 'local edit'
+            [void](Invoke-TestGit @('-C', $local, 'add', '-A'))
+            [void](Invoke-TestGit @('-C', $local, 'commit', '-m', 'local edit'))
+            Write-Utf8NoBom (Join-Path $remoteWork 'Remote.md') 'remote edit'
+            [void](Invoke-TestGit @('-C', $remoteWork, 'add', '-A'))
+            [void](Invoke-TestGit @('-C', $remoteWork, 'commit', '-m', 'remote edit'))
+            [void](Invoke-TestGit @('-C', $remoteWork, 'push', 'origin', 'main'))
+
+            $result = Invoke-PsScript -ScriptPath $syncScript -Arguments @(
+                '-VaultPath', $local, '-SyncStrategy', 'Rebase', '-NoPopup',
+                '-StatusPath', $statusPath, '-LogPath', (Join-Path $tempRoot 'rebase-success.log')
+            )
+            Assert-True ($result.ExitCode -eq 0) "Rebase sync failed: $($result.Output)"
+            Assert-True (Test-Path -LiteralPath (Join-Path $local 'Remote.md')) 'Remote non-overlapping file was not preserved.'
+            Assert-True (Test-Path -LiteralPath (Join-Path $local 'Local.md')) 'Local non-overlapping file was not preserved.'
+            $remoteFile = Invoke-TestGit @('-C', $bare, 'show', 'main:Local.md')
+            Assert-Contains $remoteFile.Output 'local edit'
+            $status = Get-Content -LiteralPath $statusPath -Raw | ConvertFrom-Json
+            Assert-True ($status.outcome -eq 'Success') "Expected Success status, got $($status.outcome)"
+        }
+
+        Register-Test 'GitSync: Rebase conflict aborts cleanly and records failure' {
+            $bare = Join-Path $tempRoot 'rebase-conflict.git'
+            $local = Join-Path $tempRoot 'rebase-conflict-local'
+            $remoteWork = Join-Path $tempRoot 'rebase-conflict-remote'
+            $statusPath = Join-Path $tempRoot 'rebase-conflict-status.json'
+            [void](Invoke-TestGit @('init', '--bare', '-b', 'main', $bare))
+            [void](Invoke-TestGit @('clone', $bare, $local))
+            [void](Invoke-TestGit @('-C', $local, 'config', 'user.name', 'Test User'))
+            [void](Invoke-TestGit @('-C', $local, 'config', 'user.email', 'test@example.invalid'))
+            [void](Invoke-TestGit @('-C', $local, 'checkout', '-B', 'main'))
+            Write-Utf8NoBom (Join-Path $local 'Shared.md') 'base'
+            [void](Invoke-TestGit @('-C', $local, 'add', '-A'))
+            [void](Invoke-TestGit @('-C', $local, 'commit', '-m', 'base'))
+            [void](Invoke-TestGit @('-C', $local, 'push', '-u', 'origin', 'main'))
+            [void](Invoke-TestGit @('clone', $bare, $remoteWork))
+            [void](Invoke-TestGit @('-C', $remoteWork, 'config', 'user.name', 'Remote User'))
+            [void](Invoke-TestGit @('-C', $remoteWork, 'config', 'user.email', 'remote@example.invalid'))
+            Write-Utf8NoBom (Join-Path $local 'Shared.md') 'local conflict'
+            [void](Invoke-TestGit @('-C', $local, 'add', '-A'))
+            [void](Invoke-TestGit @('-C', $local, 'commit', '-m', 'local edit'))
+            Write-Utf8NoBom (Join-Path $remoteWork 'Shared.md') 'remote conflict'
+            [void](Invoke-TestGit @('-C', $remoteWork, 'add', '-A'))
+            [void](Invoke-TestGit @('-C', $remoteWork, 'commit', '-m', 'remote edit'))
+            [void](Invoke-TestGit @('-C', $remoteWork, 'push', 'origin', 'main'))
+
+            $result = Invoke-PsScript -ScriptPath $syncScript -Arguments @(
+                '-VaultPath', $local, '-SyncStrategy', 'Rebase', '-NoPopup',
+                '-StatusPath', $statusPath, '-LogPath', (Join-Path $tempRoot 'rebase-conflict.log')
+            )
+            Assert-True ($result.ExitCode -ne 0) 'Expected Rebase to report a content conflict.'
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $local '.git\REBASE_HEAD'))) 'REBASE_HEAD remains after abort.'
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $local '.git\rebase-merge'))) 'rebase-merge remains after abort.'
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $local '.git\rebase-apply'))) 'rebase-apply remains after abort.'
+            Assert-Contains (Get-Content -LiteralPath (Join-Path $local 'Shared.md') -Raw) 'local conflict'
+            $status = Get-Content -LiteralPath $statusPath -Raw | ConvertFrom-Json
+            Assert-True ($status.outcome -eq 'Failed') "Expected Failed status, got $($status.outcome)"
+            Assert-True ($status.consecutiveFailures -eq 1) 'Expected one consecutive failure.'
+        }
+
+        Register-Test 'GitSync: ConflictCopy keeps remote and non-conflicting local files' {
+            $bare = Join-Path $tempRoot 'conflict-copy.git'
+            $local = Join-Path $tempRoot 'conflict-copy-local'
+            $remoteWork = Join-Path $tempRoot 'conflict-copy-remote'
+            $statusPath = Join-Path $tempRoot 'conflict-copy-status.json'
+            [void](Invoke-TestGit @('init', '--bare', '-b', 'main', $bare))
+            [void](Invoke-TestGit @('clone', $bare, $local))
+            [void](Invoke-TestGit @('-C', $local, 'config', 'user.name', 'Test User'))
+            [void](Invoke-TestGit @('-C', $local, 'config', 'user.email', 'test@example.invalid'))
+            [void](Invoke-TestGit @('-C', $local, 'checkout', '-B', 'main'))
+            Write-Utf8NoBom (Join-Path $local 'Shared.md') 'base'
+            [void](Invoke-TestGit @('-C', $local, 'add', '-A'))
+            [void](Invoke-TestGit @('-C', $local, 'commit', '-m', 'base'))
+            [void](Invoke-TestGit @('-C', $local, 'push', '-u', 'origin', 'main'))
+            [void](Invoke-TestGit @('clone', $bare, $remoteWork))
+            [void](Invoke-TestGit @('-C', $remoteWork, 'config', 'user.name', 'Remote User'))
+            [void](Invoke-TestGit @('-C', $remoteWork, 'config', 'user.email', 'remote@example.invalid'))
+            Write-Utf8NoBom (Join-Path $local 'Shared.md') 'local version'
+            Write-Utf8NoBom (Join-Path $local 'LocalOnly.md') 'local non-conflicting'
+            [void](Invoke-TestGit @('-C', $local, 'add', '-A'))
+            [void](Invoke-TestGit @('-C', $local, 'commit', '-m', 'local edit'))
+            Write-Utf8NoBom (Join-Path $remoteWork 'Shared.md') 'remote version'
+            Write-Utf8NoBom (Join-Path $remoteWork 'RemoteOnly.md') 'remote non-conflicting'
+            [void](Invoke-TestGit @('-C', $remoteWork, 'add', '-A'))
+            [void](Invoke-TestGit @('-C', $remoteWork, 'commit', '-m', 'remote edit'))
+            [void](Invoke-TestGit @('-C', $remoteWork, 'push', 'origin', 'main'))
+
+            $result = Invoke-PsScript -ScriptPath $syncScript -Arguments @(
+                '-VaultPath', $local, '-SyncStrategy', 'ConflictCopy', '-NoPopup',
+                '-StatusPath', $statusPath, '-LogPath', (Join-Path $tempRoot 'conflict-copy.log')
+            )
+            Assert-True ($result.ExitCode -eq 0) "ConflictCopy sync failed: $($result.Output)"
+            Assert-Contains (Get-Content -LiteralPath (Join-Path $local 'Shared.md') -Raw) 'remote version'
+            Assert-Contains (Get-Content -LiteralPath (Join-Path $local 'LocalOnly.md') -Raw) 'local non-conflicting'
+            Assert-Contains (Get-Content -LiteralPath (Join-Path $local 'RemoteOnly.md') -Raw) 'remote non-conflicting'
+            $copies = @(Get-ChildItem -LiteralPath $local -Filter 'Shared (sync-conflict *).md' -File)
+            Assert-True ($copies.Count -eq 1) "Expected one conflict copy, found $($copies.Count)."
+            Assert-Contains (Get-Content -LiteralPath $copies[0].FullName -Raw) 'local version'
+            $status = Get-Content -LiteralPath $statusPath -Raw | ConvertFrom-Json
+            Assert-True ($status.outcome -eq 'ConflictCopy') "Expected ConflictCopy status, got $($status.outcome)"
+            $remainingState = Invoke-TestGit @('-C', $local, 'status', '--porcelain')
+            Assert-True ((($remainingState.Output | Out-String).Trim().Length) -eq 0) "ConflictCopy left a dirty worktree: $($remainingState.Output -join ', ')"
+        }
+
+        Register-Test 'GitSync: oversized staged files honor MaxFileMB, syncignore, skip flag, and unborn HEAD' {
+            $bare = Join-Path $tempRoot 'safety-size.git'
+            $local = Join-Path $tempRoot 'safety-size-local'
+            $statusPath = Join-Path $tempRoot 'safety-size-status.json'
+            [void](Invoke-TestGit @('init', '--bare', '-b', 'main', $bare))
+            [void](Invoke-TestGit @('clone', $bare, $local))
+            [void](Invoke-TestGit @('-C', $local, 'config', 'user.name', 'Test User'))
+            [void](Invoke-TestGit @('-C', $local, 'config', 'user.email', 'test@example.invalid'))
+            [void](Invoke-TestGit @('-C', $local, 'checkout', '-B', 'main'))
+            Write-Utf8NoBom (Join-Path $local 'Seed.md') 'seed'
+            [void](Invoke-TestGit @('-C', $local, 'add', '-A'))
+            [void](Invoke-TestGit @('-C', $local, 'commit', '-m', 'seed'))
+            [void](Invoke-TestGit @('-C', $local, 'push', '-u', 'origin', 'main'))
+            Write-Utf8NoBom (Join-Path $local '.syncignore') "allowed.bin`n"
+            Write-Utf8NoBom (Join-Path $local 'allowed.bin') ('x' * ((1MB) + 1))
+            $ignored = Invoke-PsScript -ScriptPath $syncScript -Arguments @(
+                '-VaultPath', $local, '-MaxFileMB', '1', '-NoPopup', '-StatusPath', $statusPath,
+                '-LogPath', (Join-Path $tempRoot 'safety-size.log')
+            )
+            Assert-True ($ignored.ExitCode -eq 0) "syncignore did not exempt the selected file: $($ignored.Output)"
+            Write-Utf8NoBom (Join-Path $local 'blocked.bin') ('y' * ((1MB) + 1))
+            $blocked = Invoke-PsScript -ScriptPath $syncScript -Arguments @(
+                '-VaultPath', $local, '-MaxFileMB', '1', '-NoPopup', '-StatusPath', $statusPath,
+                '-LogPath', (Join-Path $tempRoot 'safety-size.log')
+            )
+            Assert-True ($blocked.ExitCode -ne 0) 'Expected oversized staged file to be blocked.'
+            Assert-Contains $blocked.Output 'rule MaxFileMB'
+            $status = Get-Content -LiteralPath $statusPath -Raw | ConvertFrom-Json
+            Assert-True ($status.outcome -eq 'Blocked') "Expected Blocked status, got $($status.outcome)"
+            $staged = Invoke-TestGit @('-C', $local, 'diff', '--cached', '--name-only')
+            Assert-True ((($staged.Output | Out-String).Trim().Length) -eq 0) "Safety block left staged paths: $($staged.Output -join ', ')"
+            $skipped = Invoke-PsScript -ScriptPath $syncScript -Arguments @(
+                '-VaultPath', $local, '-MaxFileMB', '1', '-SkipSafetyGates', '-NoPopup', '-StatusPath', $statusPath,
+                '-LogPath', (Join-Path $tempRoot 'safety-size.log')
+            )
+            Assert-True ($skipped.ExitCode -eq 0) "SkipSafetyGates did not allow the staged file: $($skipped.Output)"
+
+            $unborn = Join-Path $tempRoot 'safety-size-unborn'
+            New-Item -ItemType Directory -Force -Path $unborn | Out-Null
+            [void](Invoke-TestGit @('-C', $unborn, 'init', '-b', 'main'))
+            [void](Invoke-TestGit @('-C', $unborn, 'config', 'user.name', 'Test User'))
+            [void](Invoke-TestGit @('-C', $unborn, 'config', 'user.email', 'test@example.invalid'))
+            Write-Utf8NoBom (Join-Path $unborn 'too-big.bin') ('z' * ((1MB) + 1))
+            $unbornResult = Invoke-PsScript -ScriptPath $syncScript -Arguments @(
+                '-VaultPath', $unborn, '-MaxFileMB', '1', '-NoPopup',
+                '-StatusPath', (Join-Path $tempRoot 'safety-unborn-status.json'),
+                '-LogPath', (Join-Path $tempRoot 'safety-unborn.log')
+            )
+            Assert-True ($unbornResult.ExitCode -ne 0) 'Expected oversized file on unborn HEAD to be blocked.'
+            $unbornStaged = Invoke-TestGit @('-C', $unborn, 'diff', '--cached', '--name-only')
+            Assert-True ((($unbornStaged.Output | Out-String).Trim().Length) -eq 0) 'Unborn HEAD safety block left staged paths.'
+        }
+
+        Register-Test 'GitSync: secret signatures block staged text without logging secret values' {
+            $secretCases = @(
+                [PSCustomObject]@{ Value = ('gh' + 'p_' + ('a' * 24)); Rule = 'GitHub token prefix' },
+                [PSCustomObject]@{ Value = ('github' + '_pat_' + ('b' * 24)); Rule = 'GitHub token prefix' },
+                [PSCustomObject]@{ Value = ('gh' + 'o_' + ('c' * 24)); Rule = 'GitHub token prefix' },
+                [PSCustomObject]@{ Value = ('gh' + 's_' + ('d' * 24)); Rule = 'GitHub token prefix' },
+                [PSCustomObject]@{ Value = ('-----BE' + 'GIN PRIVATE KEY-----'); Rule = 'PEM private key header' },
+                [PSCustomObject]@{ Value = ('AK' + 'IA' + ('E' * 16)); Rule = 'AWS access key' },
+                [PSCustomObject]@{ Value = ('s' + 'k-' + ('f' * 24)); Rule = 'sk API key' }
+            )
+            $caseNumber = 0
+            foreach ($secretCase in $secretCases) {
+                $vault = Join-Path $tempRoot "safety-secret-$caseNumber"
+                New-Item -ItemType Directory -Force -Path $vault | Out-Null
+                [void](Invoke-TestGit @('-C', $vault, 'init', '-b', 'main'))
+                [void](Invoke-TestGit @('-C', $vault, 'config', 'user.name', 'Test User'))
+                [void](Invoke-TestGit @('-C', $vault, 'config', 'user.email', 'test@example.invalid'))
+                Write-Utf8NoBom (Join-Path $vault 'secret.txt') ("value=" + $secretCase.Value)
+                $logPath = Join-Path $tempRoot "safety-secret-$caseNumber.log"
+                $result = Invoke-PsScript -ScriptPath $syncScript -Arguments @(
+                    '-VaultPath', $vault, '-NoPopup',
+                    '-StatusPath', (Join-Path $tempRoot "safety-secret-$caseNumber-status.json"), '-LogPath', $logPath
+                )
+                Assert-True ($result.ExitCode -ne 0) "Expected secret case $caseNumber to be blocked."
+                Assert-Contains $result.Output $secretCase.Rule
+                $loggedText = (Get-Content -LiteralPath $logPath -Raw) + $result.Output
+                Assert-True ($loggedText.IndexOf($secretCase.Value, [System.StringComparison]::Ordinal) -lt 0) "Secret case $caseNumber was logged."
+                $caseNumber++
+            }
+            # Ensure normal words containing 'sk-' (e.g. 'task-...') do not false-positive
+            $benignVault = Join-Path $tempRoot 'safety-secret-benign'
+            $benignBare = Join-Path $tempRoot 'safety-secret-benign.git'
+            [void](Invoke-TestGit @('init', '--bare', '-b', 'main', $benignBare))
+            [void](Invoke-TestGit @('clone', $benignBare, $benignVault))
+            [void](Invoke-TestGit @('-C', $benignVault, 'config', 'user.name', 'Test User'))
+            [void](Invoke-TestGit @('-C', $benignVault, 'config', 'user.email', 'test@example.invalid'))
+            [void](Invoke-TestGit @('-C', $benignVault, 'checkout', '-B', 'main'))
+            Write-Utf8NoBom (Join-Path $benignVault 'Note.md') ('Reference id: ta' + 'sk-' + ('1' * 30))
+            $benignRes = Invoke-PsScript -ScriptPath $syncScript -Arguments @(
+                '-VaultPath', $benignVault, '-NoPopup',
+                '-StatusPath', (Join-Path $tempRoot 'safety-secret-benign-status.json'),
+                '-LogPath', (Join-Path $tempRoot 'safety-secret-benign.log')
+            )
+            Assert-True ($benignRes.ExitCode -eq 0) "Benign task-... string falsely triggered secret gate: $($benignRes.Output)"
+        }
+
+        Register-Test 'GitSync: status fields track repeated failures and recovery' {
+            $vault = Join-Path $tempRoot 'status-recovery'
+            $bare = Join-Path $tempRoot 'status-recovery.git'
+            New-Item -ItemType Directory -Force -Path $vault | Out-Null
+            [void](Invoke-TestGit @('init', '--bare', '-b', 'main', $bare))
+            [void](Invoke-TestGit @('-C', $vault, 'init', '-b', 'main'))
+            [void](Invoke-TestGit @('-C', $vault, 'config', 'user.name', 'Test User'))
+            [void](Invoke-TestGit @('-C', $vault, 'config', 'user.email', 'test@example.invalid'))
+            Write-Utf8NoBom (Join-Path $vault 'Note.md') 'status test'
+            $statusPath = Join-Path $tempRoot 'status-recovery.json'
+            $logPath = Join-Path $tempRoot 'status-recovery.log'
+            $first = Invoke-PsScript -ScriptPath $syncScript -Arguments @('-VaultPath', $vault, '-NoPopup', '-StatusPath', $statusPath, '-LogPath', $logPath)
+            Assert-True ($first.ExitCode -ne 0) 'Expected push without a remote to fail.'
+            $firstStatus = Get-Content -LiteralPath $statusPath -Raw | ConvertFrom-Json
+            foreach ($field in @('timestamp', 'vaultPath', 'outcome', 'strategy', 'branch', 'remote', 'ahead', 'behind', 'consecutiveFailures', 'lastError', 'lastErrorReason', 'lastSuccessTimestamp')) {
+                Assert-True ($null -ne $firstStatus.PSObject.Properties[$field]) "Status is missing '$field'."
+            }
+            Assert-True ($firstStatus.outcome -eq 'Failed') "Expected Failed status, got $($firstStatus.outcome)"
+            Assert-True ($firstStatus.consecutiveFailures -eq 1) 'Expected first failure count to be 1.'
+            $second = Invoke-PsScript -ScriptPath $syncScript -Arguments @('-VaultPath', $vault, '-NoPopup', '-StatusPath', $statusPath, '-LogPath', $logPath)
+            Assert-True ($second.ExitCode -ne 0) 'Expected the retry without a remote to fail.'
+            $secondStatus = Get-Content -LiteralPath $statusPath -Raw | ConvertFrom-Json
+            Assert-True ($secondStatus.consecutiveFailures -eq 2) 'Repeated failure did not increment the consecutive count.'
+            Assert-True ($secondStatus.lastErrorReason -eq $firstStatus.lastErrorReason) 'Repeated error reason changed unexpectedly.'
+            [void](Invoke-TestGit @('-C', $vault, 'remote', 'add', 'origin', $bare))
+            $repeated = Invoke-PsScript -ScriptPath $syncScript -Arguments @('-VaultPath', $vault, '-NoPopup', '-StatusPath', $statusPath, '-LogPath', $logPath)
+            Assert-True ($repeated.ExitCode -eq 0) "Expected repaired sync to recover: $($repeated.Output)"
+            $recovered = Get-Content -LiteralPath $statusPath -Raw | ConvertFrom-Json
+            Assert-True ($recovered.outcome -eq 'Success') "Expected Success status, got $($recovered.outcome)"
+            Assert-True ($recovered.ahead -eq 0) "Expected ahead 0 after push, got $($recovered.ahead)"
+            Assert-True ($recovered.behind -eq 0) "Expected behind 0 after push, got $($recovered.behind)"
+            Assert-True ($recovered.consecutiveFailures -eq 0) 'Recovery did not reset consecutive failures.'
+            Assert-True (-not [string]::IsNullOrWhiteSpace($recovered.lastSuccessTimestamp)) 'Recovery did not set lastSuccessTimestamp.'
+            Assert-True ($recovered.lastErrorReason -eq $null) 'Recovery did not clear lastErrorReason.'
+        }
     } else {
         Write-Host '[SKIP] Git not available; skipping GitSync runtime tests.' -ForegroundColor Yellow
     }
@@ -780,6 +1038,47 @@ exit /b 2
         Assert-Contains $res.Output 'Obsidian sync tasks:'
         Assert-Contains $res.Output 'Discovered Obsidian vaults: 0'
         Assert-Contains $res.Output 'Goodbye.'
+    }
+
+    Register-Test 'Setup and VaultHealth: display explicit sync status files' {
+        $vault = Join-Path $tempRoot 'status-display-vault'
+        $statusPath = Join-Path $tempRoot 'status-display.json'
+        $appData = Join-Path $tempRoot 'status-display-appdata'
+        New-Item -ItemType Directory -Force -Path $vault, $appData | Out-Null
+        $status = [PSCustomObject]@{
+            timestamp = '2026-12-29T22:00:00.000+06:00'
+            vaultPath = $vault
+            outcome = 'Failed'
+            strategy = 'Rebase'
+            branch = 'main'
+            remote = 'origin'
+            ahead = 1
+            behind = 0
+            consecutiveFailures = 2
+            lastError = 'test failure'
+            lastErrorReason = 'Git push failed'
+            lastSuccessTimestamp = $null
+        } | ConvertTo-Json -Depth 4
+        Write-Utf8NoBom $statusPath $status
+        $health = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @(
+            '-VaultPath', $vault, '-SyncStatusPath', $statusPath, '-SkipLinks', '-SkipOrphans'
+        )
+        Assert-True ($health.ExitCode -eq 0) "VaultHealth status display failed: $($health.Output)"
+        Assert-Contains $health.Output '[WARN] Vault sync: Failed (2 consecutive failure(s)) - Git push failed'
+
+        $setup = Invoke-PsScript -ScriptPath $setupScript -Arguments @('-SyncStatusPath', $statusPath) -EnvOverrides @{ APPDATA = $appData } -StdinText '0'
+        Assert-True ($setup.ExitCode -eq 0) "Setup status display failed: $($setup.Output)"
+        Assert-Contains $setup.Output 'Vault sync health: Failed (2 consecutive failure(s)) - Git push failed'
+
+        $localStatusPath = Join-Path $appData 'ObsidianVaultGitSync\status.json'
+        $localStatus = $status | ConvertFrom-Json
+        $localStatus.vaultPath = $vault
+        Write-Utf8NoBom $localStatusPath ($localStatus | ConvertTo-Json -Depth 4)
+        $defaultHealth = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @(
+            '-VaultPath', $vault, '-SkipLinks', '-SkipOrphans'
+        ) -EnvOverrides @{ LOCALAPPDATA = $appData }
+        Assert-True ($defaultHealth.ExitCode -eq 0) "Default status discovery failed: $($defaultHealth.Output)"
+        Assert-Contains $defaultHealth.Output '[WARN] Vault sync: Failed (2 consecutive failure(s)) - Git push failed'
     }
 
     Register-Test 'Setup: Sync Log shows requested tail and handles missing log cleanly' {
@@ -1182,9 +1481,17 @@ exit /b 0
             [void](Invoke-TestGit @('-C', $repo, 'remote', 'add', 'origin', 'https://example.com/test.git'))
             Write-Utf8NoBom (Join-Path $repo '.gitignore') '.obsidian/'
 
-            $rOk = Invoke-PsScript -ScriptPath $installTaskScript -Arguments @('-VaultPath', $repo, '-TaskName', 'TestWhatIfTask', '-WhatIf')
+            $rOk = Invoke-PsScript -ScriptPath $installTaskScript -Arguments @(
+                '-VaultPath', $repo, '-TaskName', 'TestWhatIfTask', '-SyncStrategy', 'Rebase',
+                '-MaxFileMB', '12', '-SkipSafetyGates', '-NoPopup', '-WhatIf'
+            )
             Assert-True ($rOk.ExitCode -eq 0) "install-hourly-task -WhatIf failed: $($rOk.Output)"
             Assert-Contains $rOk.Output 'What if:'
+            $installerText = Get-Content -LiteralPath $installTaskScript -Raw -Encoding UTF8
+            Assert-Contains $installerText '-SyncStrategy'
+            Assert-Contains $installerText '-MaxFileMB'
+            Assert-Contains $installerText '-SkipSafetyGates'
+            Assert-Contains $installerText '-NoPopup'
 
             $rBad = Invoke-PsScript -ScriptPath $installTaskScript -Arguments @('-VaultPath', $repo, '-Branch', 'main" -BadArg x')
             Assert-True ($rBad.ExitCode -ne 0) 'Expected invalid -Branch to fail'
