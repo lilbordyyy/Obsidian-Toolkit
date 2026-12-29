@@ -4,11 +4,28 @@ param(
     [string]$Branch = 'main',
     [string]$Remote = 'origin',
     [switch]$NoFilenames,
-    [string]$LogPath = (Join-Path $env:LOCALAPPDATA 'ObsidianVaultGitSync\sync.log')
+    [string]$LogPath = (Join-Path $env:LOCALAPPDATA 'ObsidianVaultGitSync\sync.log'),
+    [ValidateSet('FastForwardOnly', 'Rebase', 'ConflictCopy')]
+    [string]$SyncStrategy = 'FastForwardOnly',
+    [ValidateRange(0, 1048576)]
+    [int]$MaxFileMB = 95,
+    [switch]$SkipSafetyGates,
+    [switch]$NoPopup,
+    [string]$StatusPath = (Join-Path $env:LOCALAPPDATA 'ObsidianVaultGitSync\status.json')
 )
 
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot '..\lib\ObsidianTools.Common.psm1') -Force
+$script:StatusWritten = $false
+$script:PreviousStatus = $null
+$script:ConsecutiveFailures = 0
+$script:LastErrorReason = $null
+$script:LastSuccessTimestamp = $null
+$script:StatusBranch = $Branch
+$script:StatusRemote = $Remote
+$script:StatusAhead = 0
+$script:StatusBehind = 0
+$script:StatusVault = $VaultPath
 
 function Write-SyncLog {
     param([string]$Message)
@@ -17,7 +34,7 @@ function Write-SyncLog {
     if ($LogPath) {
         try {
             $logDir = Split-Path -Path $LogPath -Parent
-            if ($logDir -and -not (Test-Path -LiteralPath $logDir)) {
+            if ($logDir -and -not (Test-Path -LiteralPath $logDir -PathType Container)) {
                 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
             }
             if (Test-Path -LiteralPath $LogPath -PathType Leaf) {
@@ -31,7 +48,7 @@ function Write-SyncLog {
             }
             [System.IO.File]::AppendAllText($LogPath, ($line + [Environment]::NewLine), (New-Object System.Text.UTF8Encoding($false)))
         } catch {
-            # Do not fail sync if logging cannot write
+            # Logging must not prevent a vault sync.
         }
     }
 }
@@ -40,24 +57,24 @@ function Expand-ShortPathSegments {
     param([string]$Path)
     if ([string]::IsNullOrWhiteSpace($Path) -or $Path.IndexOf('~') -lt 0) { return $Path }
     try {
-        $di = New-Object System.IO.DirectoryInfo $Path
-        $parts = New-Object 'System.Collections.Generic.Stack[string]'
-        $cur = $di
-        while ($null -ne $cur.Parent) {
-            $parts.Push($cur.Name)
-            $cur = $cur.Parent
+        $directory = New-Object System.IO.DirectoryInfo $Path
+        $segments = New-Object 'System.Collections.Generic.Stack[string]'
+        $current = $directory
+        while ($null -ne $current.Parent) {
+            $segments.Push($current.Name)
+            $current = $current.Parent
         }
-        $built = $cur.FullName
-        while ($parts.Count -gt 0) {
-            $seg = $parts.Pop()
-            if ($seg.IndexOf('~') -ge 0 -and $seg.IndexOfAny([char[]]@('*', '?')) -lt 0) {
-                $found = [System.IO.Directory]::GetDirectories($built, $seg)
-                if ($found.Length -eq 1) {
-                    $built = $found[0]
+        $built = $current.FullName
+        while ($segments.Count -gt 0) {
+            $segment = $segments.Pop()
+            if ($segment.IndexOf('~') -ge 0 -and $segment.IndexOfAny([char[]]@('*', '?')) -lt 0) {
+                $matchedDirectories = [System.IO.Directory]::GetDirectories($built, $segment)
+                if ($matchedDirectories.Length -eq 1) {
+                    $built = $matchedDirectories[0]
                     continue
                 }
             }
-            $built = Join-Path $built $seg
+            $built = Join-Path $built $segment
         }
         return (Get-NormalizedLocalPath -Path $built)
     } catch {
@@ -65,281 +82,586 @@ function Expand-ShortPathSegments {
     }
 }
 
-try {
-    [void](Assert-GitRefName -Name $Branch -Kind branch)
-} catch {
-    Write-SyncLog "ERROR: Invalid branch name '$Branch'."
-    throw
+function ConvertTo-NativeArgument {
+    param([string]$Value)
+    if ($Value.Length -gt 0 -and $Value.IndexOfAny([char[]]@(' ', "`t", '"')) -lt 0) { return $Value }
+    $builder = New-Object System.Text.StringBuilder
+    [void]$builder.Append('"')
+    $slashes = 0
+    foreach ($character in $Value.ToCharArray()) {
+        if ($character -eq '\') {
+            $slashes++
+        } elseif ($character -eq '"') {
+            [void]$builder.Append('\', ($slashes * 2) + 1)
+            [void]$builder.Append('"')
+            $slashes = 0
+        } else {
+            if ($slashes -gt 0) {
+                [void]$builder.Append('\', $slashes)
+                $slashes = 0
+            }
+            [void]$builder.Append($character)
+        }
+    }
+    if ($slashes -gt 0) { [void]$builder.Append('\', $slashes * 2) }
+    [void]$builder.Append('"')
+    return $builder.ToString()
 }
-try {
-    [void](Assert-GitRefName -Name $Remote -Kind remote)
-} catch {
-    Write-SyncLog "ERROR: Invalid remote name '$Remote'."
-    throw
-}
 
-$git = Find-Git -ThrowIfMissing
-
-$cleanVault = Format-NormalizedPath -RawPath $VaultPath
-if (-not (Test-Path -LiteralPath $cleanVault -PathType Container)) {
-    Write-SyncLog "ERROR: Vault folder not found: $cleanVault"
-    throw "Vault folder not found: $cleanVault"
-}
-
-$resolvedVault = Get-NormalizedLocalPath -Path (Resolve-Path -LiteralPath $cleanVault).ProviderPath
-
-$prevRevParseEnc = $null
-try {
+function Get-GitBlobBytes {
+    param([string]$GitExe, [string]$Vault, [string]$ObjectId)
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $GitExe
+    $startInfo.Arguments = (@('-C', $Vault, 'cat-file', 'blob', $ObjectId) | ForEach-Object { ConvertTo-NativeArgument $_ }) -join ' '
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $process = $null
+    $stream = New-Object System.IO.MemoryStream
     try {
-        $prevRevParseEnc = [Console]::OutputEncoding
+        $process = [System.Diagnostics.Process]::Start($startInfo)
+        $errorTask = $process.StandardError.ReadToEndAsync()
+        $process.StandardOutput.BaseStream.CopyTo($stream)
+        $process.WaitForExit()
+        if ($process.ExitCode -ne 0) {
+            throw "Could not read staged Git object: $($errorTask.Result.Trim())"
+        }
+        return $stream.ToArray()
+    } finally {
+        if ($null -ne $process) { $process.Dispose() }
+        $stream.Dispose()
+    }
+}
+
+function Read-PreviousStatus {
+    if (-not (Test-Path -LiteralPath $StatusPath -PathType Leaf)) { return }
+    try {
+        $script:PreviousStatus = Get-Content -LiteralPath $StatusPath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+        $script:ConsecutiveFailures = [Math]::Max(0, [int]$script:PreviousStatus.consecutiveFailures)
+        $script:LastErrorReason = $script:PreviousStatus.lastErrorReason
+        $script:LastSuccessTimestamp = $script:PreviousStatus.lastSuccessTimestamp
+    } catch {
+        Write-SyncLog "WARN: Could not read existing status file: $($_.Exception.Message)"
+    }
+}
+
+function Write-SyncStatus {
+    param(
+        [ValidateSet('Success', 'NoChanges', 'Skipped', 'ConflictCopy', 'Blocked', 'Failed')]
+        [string]$Outcome,
+        [string]$ErrorText = $null,
+        [string]$ErrorReason = $null
+    )
+    $now = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ss.fffK', [System.Globalization.CultureInfo]::InvariantCulture)
+    $isSuccess = $Outcome -in @('Success', 'NoChanges', 'ConflictCopy')
+    if ($Outcome -in @('Failed', 'Blocked')) {
+        $script:ConsecutiveFailures++
+        $script:LastErrorReason = $ErrorReason
+    } elseif ($isSuccess) {
+        $script:ConsecutiveFailures = 0
+        $script:LastErrorReason = $null
+        $script:LastSuccessTimestamp = $now
+    }
+    $record = [ordered]@{
+        timestamp             = $now
+        vaultPath             = $script:StatusVault
+        outcome               = $Outcome
+        strategy              = $SyncStrategy
+        branch                = $script:StatusBranch
+        remote                = $script:StatusRemote
+        ahead                 = $script:StatusAhead
+        behind                = $script:StatusBehind
+        consecutiveFailures   = $script:ConsecutiveFailures
+        lastError             = $ErrorText
+        lastErrorReason       = $script:LastErrorReason
+        lastSuccessTimestamp  = $script:LastSuccessTimestamp
+    }
+    $parent = Split-Path -Path $StatusPath -Parent
+    if ($parent -and -not (Test-Path -LiteralPath $parent -PathType Container)) {
+        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    }
+    $tempPath = "$StatusPath.tmp.$([guid]::NewGuid().ToString('N'))"
+    try {
+        $json = $record | ConvertTo-Json -Depth 4
+        [System.IO.File]::WriteAllText($tempPath, $json, (New-Object System.Text.UTF8Encoding($false)))
+        if (Test-Path -LiteralPath $StatusPath -PathType Leaf) {
+            [System.IO.File]::Replace($tempPath, $StatusPath, [NullString]::Value)
+        } else {
+            Move-Item -LiteralPath $tempPath -Destination $StatusPath -Force
+        }
+        $script:StatusWritten = $true
+    } finally {
+        if (Test-Path -LiteralPath $tempPath -PathType Leaf) {
+            Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+    return ($script:PreviousStatus)
+}
+
+function Complete-Sync {
+    param(
+        [ValidateSet('Success', 'NoChanges', 'Skipped', 'ConflictCopy', 'Blocked', 'Failed')]
+        [string]$Outcome,
+        [string]$ErrorText = $null,
+        [string]$ErrorReason = $null,
+        [string]$NotificationMessage = $null
+    )
+    $previousFailureCount = $script:ConsecutiveFailures
+    $previousReason = $script:LastErrorReason
+    [void](Write-SyncStatus -Outcome $Outcome -ErrorText $ErrorText -ErrorReason $ErrorReason)
+    if ($Outcome -in @('Blocked', 'Failed')) {
+        if ($previousFailureCount -eq 0 -or $previousReason -ne $ErrorReason) {
+            if (-not $NotificationMessage) { $NotificationMessage = $ErrorReason }
+            Show-DesktopNotification -Title 'Obsidian vault sync failed' -Message $NotificationMessage -IsError -NoPopup:$NoPopup
+        }
+    } elseif ($Outcome -eq 'ConflictCopy') {
+        Show-DesktopNotification -Title 'Obsidian sync conflicts saved' -Message $NotificationMessage -IsError -NoPopup:$NoPopup
+        if ($previousFailureCount -gt 0) {
+            Show-DesktopNotification -Title 'Obsidian vault sync recovered' -Message 'Vault sync is working again.' -NoPopup:$NoPopup
+        }
+    } elseif ($Outcome -in @('Success', 'NoChanges') -and $previousFailureCount -gt 0) {
+        Show-DesktopNotification -Title 'Obsidian vault sync recovered' -Message 'Vault sync is working again.' -NoPopup:$NoPopup
+    }
+}
+
+function Get-StagedPaths {
+    param([string]$GitExe)
+    $result = Invoke-GitCapture -GitExe $GitExe -GitArgs @('-c', 'core.quotepath=false', 'diff', '--cached', '--name-only')
+    if ($result.ExitCode -ne 0) { throw 'Could not list staged files for safety checks.' }
+    return @($result.Output | Where-Object { $null -ne $_ -and $_.ToString().Length -gt 0 } | ForEach-Object { $_.ToString() })
+}
+
+function Test-SyncIgnore {
+    param([string]$RelativePath, [string[]]$Patterns)
+    $normalizedPath = $RelativePath.Replace('\', '/')
+    foreach ($pattern in $Patterns) {
+        $normalizedPattern = $pattern.Trim().Replace('\', '/')
+        if (-not $normalizedPattern) { continue }
+        $wildcard = New-Object System.Management.Automation.WildcardPattern($normalizedPattern, [System.Management.Automation.WildcardOptions]::IgnoreCase)
+        if ($wildcard.IsMatch($normalizedPath)) { return $true }
+    }
+    return $false
+}
+
+function Unstage-All {
+    param([string]$GitExe, [bool]$HasHead)
+    if ($HasHead) {
+        $result = Invoke-GitCapture -GitExe $GitExe -GitArgs @('reset', '-q')
+    } else {
+        $result = Invoke-GitCapture -GitExe $GitExe -GitArgs @('rm', '--cached', '-r', '-q', '--ignore-unmatch', '--', '.')
+    }
+    if ($result.ExitCode -ne 0) {
+        throw "Could not clear the staged index after a safety gate blocked the sync: $((($result.Output | Out-String).Trim()))"
+    }
+}
+
+function Assert-StagedSafety {
+    param([string]$GitExe, [bool]$HasHead)
+    if ($SkipSafetyGates) { return }
+    $patterns = @()
+    $syncIgnorePath = Join-Path $script:StatusVault '.syncignore'
+    if (Test-Path -LiteralPath $syncIgnorePath -PathType Leaf) {
+        $patterns = @(Get-Content -LiteralPath $syncIgnorePath -Encoding UTF8 | ForEach-Object {
+            $entry = $_.Trim()
+            if ($entry -and -not $entry.StartsWith('#', [System.StringComparison]::Ordinal)) { $entry }
+        })
+    }
+    foreach ($relativePath in (Get-StagedPaths -GitExe $GitExe)) {
+        if (Test-SyncIgnore -RelativePath $relativePath -Patterns $patterns) { continue }
+        $stageResult = Invoke-GitCapture -GitExe $GitExe -GitArgs @('ls-files', '--stage', '--', $relativePath)
+        if ($stageResult.ExitCode -ne 0 -or $stageResult.Output.Count -eq 0) { continue }
+        $stageLine = [string]$stageResult.Output[0]
+        if ($stageLine -notmatch '^\d+\s+([0-9a-fA-F]+)\s+0\t') { continue }
+        $objectId = $Matches[1]
+        $sizeResult = Invoke-GitCapture -GitExe $GitExe -GitArgs @('cat-file', '-s', $objectId)
+        if ($sizeResult.ExitCode -ne 0) { throw "Could not inspect staged file size: $relativePath" }
+        $fileSize = [int64](($sizeResult.Output | Out-String).Trim())
+        $sizeMB = $fileSize / 1MB
+        if ($sizeMB -gt $MaxFileMB) {
+            Unstage-All -GitExe $GitExe -HasHead $HasHead
+            $rule = 'MaxFileMB'
+            $detail = "Safety gate blocked '$relativePath' (rule $rule, $([math]::Round($sizeMB, 2)) MB)."
+            Write-SyncLog "BLOCKED: $detail"
+            Complete-Sync -Outcome Blocked -ErrorText $detail -ErrorReason "Safety gate: $rule" -NotificationMessage "Sync blocked by $rule for $relativePath."
+            throw $detail
+        }
+        if ($fileSize -gt 5MB) { continue }
+        $bytes = Get-GitBlobBytes -GitExe $GitExe -Vault $script:StatusVault -ObjectId $objectId
+        $nulLimit = [Math]::Min(8192, $bytes.Length)
+        $isBinary = $false
+        for ($byteIndex = 0; $byteIndex -lt $nulLimit; $byteIndex++) {
+            if ($bytes[$byteIndex] -eq 0) { $isBinary = $true; break }
+        }
+        if ($isBinary) { continue }
+        $text = [System.Text.Encoding]::UTF8.GetString($bytes)
+        $secretRules = @(
+            [PSCustomObject]@{ Name = 'PEM private key header'; Pattern = ('-----BE' + 'GIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----') },
+            [PSCustomObject]@{ Name = 'GitHub token prefix'; Pattern = ('(?<![A-Za-z0-9_])(?:gh' + 'p_|gh' + 'o_|gh' + 's_)[A-Za-z0-9]{20,}\b|(?<![A-Za-z0-9_])github' + '_pat_[A-Za-z0-9_]{20,}\b') },
+            [PSCustomObject]@{ Name = 'AWS access key'; Pattern = ('(?<![A-Za-z0-9])AK' + 'IA[A-Z0-9]{16}\b') },
+            [PSCustomObject]@{ Name = 'sk API key'; Pattern = ('(?<![A-Za-z0-9_-])s' + 'k-(?:proj-|live-|test-|ant-)?[A-Za-z0-9_-]{20,}\b') }
+        )
+        foreach ($rule in $secretRules) {
+            if ($text -match $rule.Pattern) {
+                Unstage-All -GitExe $GitExe -HasHead $HasHead
+                $detail = "Safety gate blocked '$relativePath' (rule $($rule.Name))."
+                Write-SyncLog "BLOCKED: $detail"
+                Complete-Sync -Outcome Blocked -ErrorText $detail -ErrorReason "Safety gate: $($rule.Name)" -NotificationMessage "Sync blocked by $($rule.Name) in $relativePath."
+                throw $detail
+            }
+        }
+    }
+}
+
+function Get-ConflictPaths {
+    param([string]$GitExe)
+    $result = Invoke-GitCapture -GitExe $GitExe -GitArgs @('-c', 'core.quotepath=false', 'diff', '--name-only', '--diff-filter=U')
+    if ($result.ExitCode -ne 0) { return @() }
+    return @($result.Output | Where-Object { $_ -and $_.ToString().Trim() } | ForEach-Object { $_.ToString().Trim() })
+}
+
+function Get-ConflictCopyPath {
+    param([string]$Vault, [string]$RelativePath)
+    $originalPath = Join-Path $Vault $RelativePath
+    $directory = Split-Path -Path $originalPath -Parent
+    $stem = [System.IO.Path]::GetFileNameWithoutExtension($originalPath)
+    $extension = [System.IO.Path]::GetExtension($originalPath)
+    $dateStamp = Get-Date -Format 'dd-MM-yyyy HHmm'
+    $counter = 0
+    do {
+        $suffix = if ($counter -eq 0) { '' } else { "-$counter" }
+        $copyName = "$stem (sync-conflict $dateStamp)$suffix$extension"
+        $candidate = Join-Path $directory $copyName
+        $counter++
+    } while (Test-Path -LiteralPath $candidate)
+    return $candidate
+}
+
+$cleanVault = $VaultPath.Trim().Trim('"', "'")
+if ($cleanVault -match '^[A-Za-z]:[/\\]*$') {
+    $cleanVault = $cleanVault.Substring(0, 2) + '\'
+} else {
+    $cleanVault = $cleanVault.TrimEnd('\', '/')
+}
+$script:StatusVault = $cleanVault
+Read-PreviousStatus
+$gitPromptWasSet = Test-Path Env:GIT_TERMINAL_PROMPT
+$oldGitPrompt = $env:GIT_TERMINAL_PROMPT
+$gcmWasSet = Test-Path Env:GCM_INTERACTIVE
+$oldGcm = $env:GCM_INTERACTIVE
+$oldEncoding = $null
+$locationPushed = $false
+
+try {
+    if ($Branch -notmatch '^[A-Za-z0-9][A-Za-z0-9._/-]*$' -or $Branch -match '\.\.' -or $Branch.EndsWith('.') -or $Branch.EndsWith('/')) {
+        throw "Invalid branch name '$Branch'. Allowed characters: letters, digits, ., _, /, - (must start with letter/digit, no '..', trailing '.' or '/')."
+    }
+    if ($Remote -notmatch '^[A-Za-z0-9][A-Za-z0-9._/-]*$' -or $Remote -match '\.\.' -or $Remote.EndsWith('.') -or $Remote.EndsWith('/')) {
+        throw "Invalid remote name '$Remote'. Allowed characters: letters, digits, ., _, /, - (must start with letter/digit, no '..', trailing '.' or '/')."
+    }
+    if (-not (Test-Path -LiteralPath $cleanVault -PathType Container)) {
+        throw "Vault folder not found: $cleanVault"
+    }
+    $resolvedVault = (Resolve-Path -LiteralPath $cleanVault).ProviderPath
+    if ($resolvedVault -notmatch '^[A-Za-z]:\\$') { $resolvedVault = $resolvedVault.TrimEnd('\', '/') }
+    $script:StatusVault = $resolvedVault
+    $git = Find-Git
+    Push-Location -LiteralPath $resolvedVault
+    $locationPushed = $true
+    $env:GIT_TERMINAL_PROMPT = '0'
+    $env:GCM_INTERACTIVE = 'never'
+    try {
+        $oldEncoding = [Console]::OutputEncoding
         [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
     } catch {
-        # Headless/redirected hosts may not expose a console handle
+        # Redirected hosts may not have a console encoding.
     }
 
-    $topLevelRes = Invoke-GitCapture -GitExe $git -GitArgs @('-C', $resolvedVault, 'rev-parse', '--show-toplevel')
-    if ($topLevelRes.ExitCode -ne 0) {
-        Write-SyncLog "ERROR: Git repository not found at: $resolvedVault"
-        throw "Git repository not found at: $resolvedVault"
-    }
-    $rawTopLevel = ($topLevelRes.Output | Out-String).Trim()
-    if (-not $rawTopLevel) {
-        Write-SyncLog "ERROR: Git repository not found at: $resolvedVault"
-        throw "Git repository not found at: $resolvedVault"
-    }
+    $topLevelResult = Invoke-GitCapture -GitExe $git -GitArgs @('-C', $resolvedVault, 'rev-parse', '--show-toplevel')
+    $topLevel = if ($topLevelResult.ExitCode -eq 0) { ($topLevelResult.Output | Out-String).Trim() } else { '' }
+    if (-not $topLevel) { throw "Git repository not found at: $resolvedVault" }
+    $normTop = Get-NormalizedLocalPath -Path $topLevel
     $normVault = Get-NormalizedLocalPath -Path $resolvedVault
-    $normTopLevel = Get-NormalizedLocalPath -Path $rawTopLevel
-    if (-not [string]::Equals($normTopLevel, $normVault, [System.StringComparison]::OrdinalIgnoreCase)) {
+    if (-not [string]::Equals($normTop, $normVault, [System.StringComparison]::OrdinalIgnoreCase)) {
         $expandedVault = Expand-ShortPathSegments -Path $normVault
-        $expandedTop = Expand-ShortPathSegments -Path $normTopLevel
+        $expandedTop = Expand-ShortPathSegments -Path $normTop
         if (-not [string]::Equals($expandedTop, $expandedVault, [System.StringComparison]::OrdinalIgnoreCase)) {
-            Write-SyncLog "ERROR: Vault path is not a Git repository root: $resolvedVault (enclosing root: $normTopLevel)"
-            throw "Vault path is not a Git repository root: $resolvedVault (enclosing root: $normTopLevel)"
+            throw "Vault path is not a Git repository root: $resolvedVault (enclosing root: $normTop)"
+        }
+    }
+    $gitDirResult = Invoke-GitCapture -GitExe $git -GitArgs @('-C', $resolvedVault, 'rev-parse', '--git-dir')
+    if ($gitDirResult.ExitCode -ne 0) { throw "Git repository not found at: $resolvedVault" }
+    $gitDirText = ($gitDirResult.Output | Out-String).Trim()
+    $gitDir = if ([System.IO.Path]::IsPathRooted($gitDirText)) { $gitDirText } else { [System.IO.Path]::GetFullPath((Join-Path $resolvedVault $gitDirText)) }
+
+    foreach ($stateFile in @('MERGE_HEAD', 'REBASE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG', 'index.lock')) {
+        if (Test-Path -LiteralPath (Join-Path $gitDir $stateFile)) {
+            $skipMessage = "Active Git state ($stateFile) detected. Resolve it manually before syncing."
+            Write-SyncLog "SKIP: $skipMessage"
+            Complete-Sync -Outcome Skipped -ErrorText $skipMessage
+            return
         }
     }
 
-    $gitDirRes = Invoke-GitCapture -GitExe $git -GitArgs @('-C', $resolvedVault, 'rev-parse', '--git-dir')
-    if ($gitDirRes.ExitCode -ne 0) {
-        Write-SyncLog "ERROR: Git repository not found at: $resolvedVault"
-        throw "Git repository not found at: $resolvedVault"
-    }
-    $rawGitDir = ($gitDirRes.Output | Out-String).Trim()
-} finally {
-    if ($null -ne $prevRevParseEnc) {
-        try { [Console]::OutputEncoding = $prevRevParseEnc } catch {}
-    }
-}
-$gitDir = if ([System.IO.Path]::IsPathRooted($rawGitDir)) {
-    $rawGitDir
-} else {
-    [System.IO.Path]::GetFullPath((Join-Path $resolvedVault $rawGitDir))
-}
-
-# Abort safely if a merge, rebase, revert, bisect, or lock file is active
-foreach ($stateFile in @('MERGE_HEAD', 'REBASE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG', 'index.lock')) {
-    if (Test-Path -LiteralPath (Join-Path $gitDir $stateFile)) {
-        Write-SyncLog "SKIP: Active Git state ($stateFile) detected. Resolve it manually before syncing."
-        return
-    }
-}
-
-$prevGitPromptSet = Test-Path Env:GIT_TERMINAL_PROMPT
-$prevGitPromptVal = $env:GIT_TERMINAL_PROMPT
-$env:GIT_TERMINAL_PROMPT = '0'
-$prevGcmInteractiveSet = Test-Path Env:GCM_INTERACTIVE
-$prevGcmInteractiveVal = $env:GCM_INTERACTIVE
-$env:GCM_INTERACTIVE = 'never'
-$prevEncoding = $null
-try {
-    $prevEncoding = [Console]::OutputEncoding
-    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-} catch {
-    # Headless/redirected hosts may not expose a console handle
-}
-
-Push-Location -LiteralPath $resolvedVault
-try {
-    $statusRes = Invoke-GitCapture -GitExe $git -GitArgs @('-c', 'core.quotepath=false', 'status', '--porcelain=v2', '--branch')
-    if ($statusRes.ExitCode -ne 0) {
-        $msg = ($statusRes.Output | Out-String).Trim()
-        Write-SyncLog "ERROR: git status failed: $msg"
-        throw "git status failed with exit code $($statusRes.ExitCode)"
-    }
-
+    $statusResult = Invoke-GitCapture -GitExe $git -GitArgs @('-c', 'core.quotepath=false', 'status', '--porcelain=v2', '--branch')
+    if ($statusResult.ExitCode -ne 0) { throw "git status failed: $(($statusResult.Output | Out-String).Trim())" }
     $headOid = ''
     $activeBranch = ''
     $upstream = ''
     $aheadCount = 0
+    $behindCount = 0
     $hasUpstreamAb = $false
     $dirtyCount = 0
     $unmergedCount = 0
-
-    foreach ($line in $statusRes.Output) {
+    foreach ($line in $statusResult.Output) {
         if ($null -eq $line) { continue }
-        $s = $line.ToString()
-        if (-not $s) { continue }
-        if ($s.StartsWith('# branch.oid ', [System.StringComparison]::Ordinal)) {
-            $headOid = $s.Substring(13).Trim()
-        } elseif ($s.StartsWith('# branch.head ', [System.StringComparison]::Ordinal)) {
-            $activeBranch = $s.Substring(14).Trim()
-        } elseif ($s.StartsWith('# branch.upstream ', [System.StringComparison]::Ordinal)) {
-            $upstream = $s.Substring(18).Trim()
-        } elseif ($s.StartsWith('# branch.ab ', [System.StringComparison]::Ordinal)) {
-            $abLine = $s.Substring(12).Trim()
-            if ($abLine -match '^\+(\d+)\s+-(\d+)$') {
+        $textLine = $line.ToString()
+        if ($textLine.StartsWith('# branch.oid ', [System.StringComparison]::Ordinal)) {
+            $headOid = $textLine.Substring(13).Trim()
+        } elseif ($textLine.StartsWith('# branch.head ', [System.StringComparison]::Ordinal)) {
+            $activeBranch = $textLine.Substring(14).Trim()
+        } elseif ($textLine.StartsWith('# branch.upstream ', [System.StringComparison]::Ordinal)) {
+            $upstream = $textLine.Substring(18).Trim()
+        } elseif ($textLine.StartsWith('# branch.ab ', [System.StringComparison]::Ordinal)) {
+            $abText = $textLine.Substring(12).Trim()
+            if ($abText -match '^\+(\d+)\s+-(\d+)$') {
                 $aheadCount = [int]$Matches[1]
+                $behindCount = [int]$Matches[2]
                 $hasUpstreamAb = $true
             }
-        } elseif (-not $s.StartsWith('# ', [System.StringComparison]::Ordinal)) {
-            if ($s.StartsWith('u ', [System.StringComparison]::Ordinal)) {
-                $unmergedCount++
-            }
-            if ($s.Trim().Length -gt 0) { $dirtyCount++ }
+        } elseif (-not $textLine.StartsWith('# ', [System.StringComparison]::Ordinal)) {
+            if ($textLine.StartsWith('u ', [System.StringComparison]::Ordinal)) { $unmergedCount++ }
+            if ($textLine.Trim().Length -gt 0) { $dirtyCount++ }
         }
     }
-
+    $script:StatusAhead = $aheadCount
+    $script:StatusBehind = $behindCount
+    $hasHead = ($headOid -and $headOid -ne '(initial)')
     if ($unmergedCount -gt 0) {
-        Write-SyncLog "SKIP: Unmerged Git conflict(s) detected ($unmergedCount file(s)). Resolve them manually before syncing."
+        $skipMessage = "Unmerged Git conflict(s) detected ($unmergedCount file(s)). Resolve them manually before syncing."
+        Write-SyncLog "SKIP: $skipMessage"
+        Complete-Sync -Outcome Skipped -ErrorText $skipMessage
         return
     }
-
     if (-not $activeBranch -or $activeBranch -eq '(detached)') {
-        Write-SyncLog 'SKIP: Detached HEAD detected. Check out a branch before syncing.'
+        $skipMessage = 'Detached HEAD detected. Check out a branch before syncing.'
+        Write-SyncLog "SKIP: $skipMessage"
+        Complete-Sync -Outcome Skipped -ErrorText $skipMessage
         return
     }
     if ($activeBranch -ne $Branch) {
         Write-SyncLog "WARN: Active branch is '$activeBranch' (expected '$Branch'). Using '$activeBranch'."
         $Branch = $activeBranch
+        $script:StatusBranch = $Branch
     }
+    $targetRef = "$Remote/$Branch"
+    $remoteTrackingRef = "refs/remotes/$targetRef"
 
-    # Pull remote updates only when the working tree is clean and HEAD exists
-    $hasHead = ($headOid -and $headOid -ne '(initial)')
-    $pulledUpdates = $false
-    if ($dirtyCount -eq 0 -and $hasHead) {
+    if ($SyncStrategy -eq 'FastForwardOnly' -and $dirtyCount -eq 0 -and $hasHead) {
         $beforeHead = $headOid
-        $pullRes = Invoke-GitCapture -GitExe $git -GitArgs @('pull', '--ff-only', '--', $Remote, $Branch)
-        $pullDetail = ($pullRes.Output | ForEach-Object { $_.ToString() } | Out-String).Trim()
-        if ($pullRes.ExitCode -eq 0) {
-            if ($pullDetail.IndexOf('Already up to date.', [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
-                $afterRes = Invoke-GitCapture -GitExe $git -GitArgs @('rev-parse', 'HEAD')
-                $afterHead = if ($afterRes.ExitCode -eq 0) { ($afterRes.Output | Out-String).Trim() } else { '' }
-                if ($beforeHead -and $afterHead -and ($beforeHead -ne $afterHead)) {
-                    $pulledUpdates = $true
-                    Write-SyncLog "Pulled remote updates ($($beforeHead.Substring(0,7)) -> $($afterHead.Substring(0,7)))."
-                }
+        $pullResult = Invoke-GitCapture -GitExe $git -GitArgs @('pull', '--ff-only', '--', $Remote, $Branch)
+        $pullDetail = ($pullResult.Output | ForEach-Object { $_.ToString() } | Out-String).Trim()
+        if ($pullResult.ExitCode -eq 0) {
+            $afterResult = Invoke-GitCapture -GitExe $git -GitArgs @('rev-parse', 'HEAD')
+            $afterHead = if ($afterResult.ExitCode -eq 0) { ($afterResult.Output | Out-String).Trim() } else { '' }
+            if ($beforeHead -and $afterHead -and $beforeHead -ne $afterHead) {
+                Write-SyncLog "Pulled remote updates ($($beforeHead.Substring(0,7)) -> $($afterHead.Substring(0,7)))."
             }
+        } elseif ($pullDetail -match 'Not possible to fast-forward|divergent') {
+            throw 'Fast-forward pull failed: local and remote branches diverged.'
+        } elseif ($pullDetail -match 'Authentication failed|Permission denied|could not read Username') {
+            throw 'Fast-forward pull failed: authentication failed.'
+        } elseif ($pullDetail -match "couldn't find remote ref|does not appear to be a git repository") {
+            Write-SyncLog "WARN: Fast-forward pull skipped (remote branch '$Remote/$Branch' not found yet)."
         } else {
-            if ($pullDetail -match 'Not possible to fast-forward|divergent') {
-                Write-SyncLog "WARN: Fast-forward pull failed (local and remote diverged). Resolve manually before pushing."
-                throw "Fast-forward pull failed: local and remote branches diverged."
-            } elseif ($pullDetail -match 'Authentication failed|Permission denied|could not read Username') {
-                Write-SyncLog "WARN: Fast-forward pull failed (authentication failed). Re-authenticate Git credentials."
-                throw "Fast-forward pull failed: authentication failed."
-            } elseif ($pullDetail -match "couldn't find remote ref|does not appear to be a git repository") {
-                Write-SyncLog "WARN: Fast-forward pull skipped (remote branch '$Remote/$Branch' not found yet)."
-            } else {
-                Write-SyncLog "Skipped fast-forward pull (offline or unreachable); continuing."
-            }
+            Write-SyncLog 'Skipped fast-forward pull (offline or unreachable); continuing.'
         }
     }
 
     if (-not (Test-Path -LiteralPath (Join-Path $resolvedVault '.gitignore') -PathType Leaf)) {
         Write-SyncLog 'WARN: No .gitignore found in vault. Add one to avoid pushing plugin data.json, .env, or .trash/.'
     }
-
     $changed = @()
     if ($dirtyCount -gt 0) {
-        $addRes = Invoke-GitCapture -GitExe $git -GitArgs @('add', '-A')
-        if ($addRes.ExitCode -ne 0) {
-            $msg = ($addRes.Output | Out-String).Trim()
-            Write-SyncLog "ERROR: git add -A failed: $msg"
-            throw "git add -A failed with exit code $($addRes.ExitCode)"
+        $addResult = Invoke-GitCapture -GitExe $git -GitArgs @('add', '-A')
+        if ($addResult.ExitCode -ne 0) { throw "git add -A failed: $(($addResult.Output | Out-String).Trim())" }
+        $changed = @(Get-StagedPaths -GitExe $git)
+        if ($changed.Count -gt 0) {
+            Assert-StagedSafety -GitExe $git -HasHead ([bool]$hasHead)
+            $stamp = Get-Date -Format 'dd-MM-yyyy HH:mm'
+            if ($NoFilenames) {
+                $commitMessage = "Vault sync $stamp ($($changed.Count) file(s))"
+            } else {
+                $names = @($changed | ForEach-Object { Split-Path -Path $_ -Leaf } | Select-Object -Unique)
+                $shown = $names | Select-Object -First 4
+                $summary = $shown -join ', '
+                if ($names.Count -gt 4) { $summary += ", +$($names.Count - 4) more" }
+                $commitMessage = "Vault sync $stamp - $summary"
+            }
+            $commitResult = Invoke-GitCapture -GitExe $git -GitArgs @('commit', '-m', $commitMessage)
+            if ($commitResult.ExitCode -ne 0) { throw "git commit failed: $(($commitResult.Output | Out-String).Trim())" }
+            $hasHead = $true
         }
+    }
 
-        $diffRes = Invoke-GitCapture -GitExe $git -GitArgs @('-c', 'core.quotepath=false', 'diff', '--cached', '--name-only')
-        if ($diffRes.ExitCode -eq 0) {
-            $changed = @($diffRes.Output | Where-Object { $_ -and $_.ToString().Trim() } | ForEach-Object { $_.ToString().Trim() })
-        }
-
-        foreach ($relChanged in $changed) {
-            $fullChanged = Join-Path $resolvedVault $relChanged
-            if (Test-Path -LiteralPath $fullChanged -PathType Leaf) {
-                $lenMB = (Get-Item -LiteralPath $fullChanged).Length / 1MB
-                if ($lenMB -gt 50) {
-                    Write-SyncLog "WARN: Large staged file ($relChanged, $([math]::Round($lenMB, 1)) MB) may be rejected by GitHub."
+    $localCommit = ''
+    if ($hasHead) {
+        $headResult = Invoke-GitCapture -GitExe $git -GitArgs @('rev-parse', 'HEAD')
+        if ($headResult.ExitCode -eq 0) { $localCommit = ($headResult.Output | Out-String).Trim() }
+    }
+    $didConflictCopy = $false
+    if ($SyncStrategy -in @('Rebase', 'ConflictCopy') -and $hasHead) {
+        $pullResult = Invoke-GitCapture -GitExe $git -GitArgs @('pull', '--rebase', '--autostash', '--', $Remote, $Branch)
+        if ($pullResult.ExitCode -ne 0) {
+            $conflictPaths = @(Get-ConflictPaths -GitExe $git)
+            if ($conflictPaths.Count -gt 0) {
+                $abortResult = Invoke-GitCapture -GitExe $git -GitArgs @('rebase', '--abort')
+                if ($abortResult.ExitCode -ne 0) { throw 'Rebase conflicted and Git could not abort it cleanly.' }
+                if ($SyncStrategy -eq 'Rebase') {
+                    throw "Rebase conflict on $($conflictPaths -join ', '); rebase was aborted."
+                }
+                $savedConflicts = New-Object 'System.Collections.Generic.List[object]'
+                foreach ($conflictPath in $conflictPaths) {
+                    $localPath = Join-Path $resolvedVault $conflictPath
+                    if (Test-Path -LiteralPath $localPath -PathType Leaf) {
+                        $savedConflicts.Add([PSCustomObject]@{
+                            RelativePath = $conflictPath
+                            Bytes = [System.IO.File]::ReadAllBytes($localPath)
+                        })
+                    }
+                }
+                $mergeTarget = $remoteTrackingRef
+                $fetchTarget = Invoke-GitCapture -GitExe $git -GitArgs @('show-ref', '--verify', '--quiet', $remoteTrackingRef)
+                if ($fetchTarget.ExitCode -ne 0) {
+                    $fetchFallback = Invoke-GitCapture -GitExe $git -GitArgs @('rev-parse', '--verify', '--quiet', 'FETCH_HEAD')
+                    if ($fetchFallback.ExitCode -ne 0) {
+                        throw "Remote tracking ref '$targetRef' is missing after the failed rebase."
+                    }
+                    $mergeTarget = 'FETCH_HEAD'
+                }
+                $mergeResult = Invoke-GitCapture -GitExe $git -GitArgs @('merge', '-X', 'theirs', '--no-edit', $mergeTarget)
+                if ($mergeResult.ExitCode -ne 0) {
+                    $remainingConflicts = @(Get-ConflictPaths -GitExe $git)
+                    $resolvedTreeConflicts = $false
+                    if ($remainingConflicts.Count -gt 0 -and (Test-Path -LiteralPath (Join-Path $gitDir 'MERGE_HEAD'))) {
+                        $resolvedTreeConflicts = $true
+                        foreach ($rc in $remainingConflicts) {
+                            $inTheirs = Invoke-GitCapture -GitExe $git -GitArgs @('cat-file', '-e', "${mergeTarget}:$rc")
+                            if ($inTheirs.ExitCode -eq 0) {
+                                $coRes = Invoke-GitCapture -GitExe $git -GitArgs @('checkout', $mergeTarget, '--', $rc)
+                                if ($coRes.ExitCode -ne 0) { $resolvedTreeConflicts = $false; break }
+                                $stageRes = Invoke-GitCapture -GitExe $git -GitArgs @('add', '--', $rc)
+                                if ($stageRes.ExitCode -ne 0) { $resolvedTreeConflicts = $false; break }
+                            } else {
+                                $rmRes = Invoke-GitCapture -GitExe $git -GitArgs @('rm', '-q', '--', $rc)
+                                if ($rmRes.ExitCode -ne 0) { $resolvedTreeConflicts = $false; break }
+                            }
+                        }
+                        if ($resolvedTreeConflicts) {
+                            $finishMerge = Invoke-GitCapture -GitExe $git -GitArgs @('commit', '--no-edit')
+                            if ($finishMerge.ExitCode -ne 0) { $resolvedTreeConflicts = $false }
+                        }
+                    }
+                    if (-not $resolvedTreeConflicts) {
+                        if (Test-Path -LiteralPath (Join-Path $gitDir 'MERGE_HEAD')) {
+                            [void](Invoke-GitCapture -GitExe $git -GitArgs @('merge', '--abort'))
+                        }
+                        throw "Conflict-copy merge failed: $(($mergeResult.Output | Out-String).Trim())"
+                    }
+                }
+                $copyPaths = New-Object 'System.Collections.Generic.List[string]'
+                foreach ($savedConflict in $savedConflicts) {
+                    $copyPath = Get-ConflictCopyPath -Vault $resolvedVault -RelativePath $savedConflict.RelativePath
+                    [System.IO.File]::WriteAllBytes($copyPath, [byte[]]$savedConflict.Bytes)
+                    $copyPaths.Add($copyPath)
+                }
+                if ($copyPaths.Count -gt 0) {
+                    $copyRelativePaths = @($copyPaths | ForEach-Object { $_.Substring($resolvedVault.Length).TrimStart('\', '/') })
+                    $copyAdd = Invoke-GitCapture -GitExe $git -GitArgs (@('add', '--') + $copyRelativePaths)
+                    if ($copyAdd.ExitCode -ne 0) { throw 'Could not stage generated conflict copies.' }
+                    $copyCommit = Invoke-GitCapture -GitExe $git -GitArgs @('commit', '-m', "Vault sync conflict copies $((Get-Date).ToString('dd-MM-yyyy HH:mm'))")
+                    if ($copyCommit.ExitCode -ne 0) { throw "Could not commit conflict copies: $(($copyCommit.Output | Out-String).Trim())" }
+                }
+                $didConflictCopy = $true
+                Write-SyncLog "ConflictCopy: remote changes merged; preserved $($copyPaths.Count) local conflict copy/copies."
+            } else {
+                $rebaseState = (Test-Path -LiteralPath (Join-Path $gitDir 'REBASE_HEAD')) -or (Test-Path -LiteralPath (Join-Path $gitDir 'rebase-merge')) -or (Test-Path -LiteralPath (Join-Path $gitDir 'rebase-apply'))
+                if ($rebaseState) {
+                    [void](Invoke-GitCapture -GitExe $git -GitArgs @('rebase', '--abort'))
+                }
+                $detail = ($pullResult.Output | ForEach-Object { $_.ToString() } | Out-String).Trim()
+                if ($detail -match 'Authentication failed|Permission denied|could not read Username') {
+                    throw 'Rebase pull failed: authentication failed.'
+                }
+                if ($detail -match "couldn't find remote ref|does not appear to be a git repository") {
+                    Write-SyncLog "WARN: Rebase pull skipped (remote branch '$Remote/$Branch' not found yet)."
+                } else {
+                    Write-SyncLog 'Skipped rebase pull (offline or unreachable); continuing.'
                 }
             }
+        } else {
+            $afterResult = Invoke-GitCapture -GitExe $git -GitArgs @('rev-parse', 'HEAD')
+            $afterHead = if ($afterResult.ExitCode -eq 0) { ($afterResult.Output | Out-String).Trim() } else { '' }
+            if ($localCommit -and $afterHead -and $localCommit -ne $afterHead) {
+                Write-SyncLog "Rebased local commits onto $targetRef."
+            }
         }
     }
 
-    $stamp = Get-Date -Format 'dd-MM-yyyy HH:mm'
-    if ($changed.Count -gt 0) {
-        if ($NoFilenames) {
-            $commitMsg = "Vault sync $stamp ($($changed.Count) file(s))"
-        } else {
-            $names = @($changed | ForEach-Object { Split-Path $_ -Leaf } | Select-Object -Unique)
-            $shown = $names | Select-Object -First 4
-            $summary = $shown -join ', '
-            if ($names.Count -gt 4) {
-                $summary += ", +$($names.Count - 4) more"
-            }
-            $commitMsg = "Vault sync $stamp - $summary"
-        }
-
-        $commitRes = Invoke-GitCapture -GitExe $git -GitArgs @('commit', '-m', $commitMsg)
-        if ($commitRes.ExitCode -ne 0) {
-            $msg = ($commitRes.Output | Out-String).Trim()
-            Write-SyncLog "ERROR: git commit failed: $msg"
-            throw "git commit failed with exit code $($commitRes.ExitCode)"
-        }
-    }
-
-    $targetRef = "$Remote/$Branch"
-    $remoteTrackingRef = "refs/remotes/$targetRef"
-    if ($hasHead -or $changed.Count -gt 0) {
-        if ($changed.Count -eq 0 -and $hasUpstreamAb -and ($upstream -eq $targetRef) -and -not $pulledUpdates) {
-            $ahead = $aheadCount
-        } elseif ($changed.Count -gt 0 -and $hasUpstreamAb -and ($upstream -eq $targetRef)) {
-            $ahead = $aheadCount + 1
-        } else {
-            $verifyRef = Invoke-GitCapture -GitExe $git -GitArgs @('show-ref', '--verify', '--quiet', $remoteTrackingRef)
-            if ($verifyRef.ExitCode -eq 0) {
-                $aheadRes = Invoke-GitCapture -GitExe $git -GitArgs @('rev-list', '--count', "$remoteTrackingRef..HEAD")
-            } else {
-                $aheadRes = Invoke-GitCapture -GitExe $git -GitArgs @('rev-list', '--count', 'HEAD')
-            }
-            $aheadText = ($aheadRes.Output | Out-String).Trim()
-            $ahead = if ($aheadRes.ExitCode -eq 0 -and $aheadText -match '^\d+$') { [int]$aheadText } else { if ($changed.Count -gt 0) { 1 } else { 0 } }
+    $trackingResult = Invoke-GitCapture -GitExe $git -GitArgs @('show-ref', '--verify', '--quiet', $remoteTrackingRef)
+    if ($trackingResult.ExitCode -eq 0) {
+        $countResult = Invoke-GitCapture -GitExe $git -GitArgs @('rev-list', '--left-right', '--count', "HEAD...$remoteTrackingRef")
+        $countText = ($countResult.Output | Out-String).Trim()
+        if ($countResult.ExitCode -eq 0 -and $countText -match '^(\d+)\s+(\d+)$') {
+            $script:StatusAhead = [int]$Matches[1]
+            $script:StatusBehind = [int]$Matches[2]
         }
     } else {
-        $ahead = 0
+        $aheadResult = Invoke-GitCapture -GitExe $git -GitArgs @('rev-list', '--count', 'HEAD')
+        $aheadText = ($aheadResult.Output | Out-String).Trim()
+        if ($aheadResult.ExitCode -eq 0 -and $aheadText -match '^\d+$') { $script:StatusAhead = [int]$aheadText }
     }
-
-    if ($ahead -eq 0) {
+    if ($script:StatusAhead -eq 0) {
         Write-SyncLog 'No vault changes to sync.'
+        Complete-Sync -Outcome NoChanges
         return
     }
-
-    $pushRes = Invoke-GitCapture -GitExe $git -GitArgs @('push', '-u', '--', $Remote, $Branch)
-    if ($pushRes.ExitCode -ne 0) {
-        $msg = ($pushRes.Output | Out-String).Trim()
-        Write-SyncLog "ERROR: git push failed: $msg"
-        throw "git push failed with exit code $($pushRes.ExitCode)"
+    $pushedCommits = $script:StatusAhead
+    $pushResult = Invoke-GitCapture -GitExe $git -GitArgs @('push', '-u', '--', $Remote, $Branch)
+    if ($pushResult.ExitCode -ne 0) {
+        $pushDetail = ($pushResult.Output | ForEach-Object { $_.ToString() } | Out-String).Trim()
+        throw "git push failed: $pushDetail"
     }
-    Write-SyncLog "Synced vault to GitHub ($stamp, $ahead commit(s) pushed)."
+    $script:StatusAhead = 0
+    $script:StatusBehind = 0
+    $stamp = Get-Date -Format 'dd-MM-yyyy HH:mm'
+    Write-SyncLog "Synced vault to GitHub ($stamp, $pushedCommits commit(s) pushed)."
+    if ($didConflictCopy) {
+        Complete-Sync -Outcome ConflictCopy -NotificationMessage 'Remote edits were merged. Local conflict copies were saved in the vault.'
+    } else {
+        Complete-Sync -Outcome Success
+    }
+} catch {
+    $message = $_.Exception.Message
+    if (-not $script:StatusWritten) {
+        $reason = $message
+        if ($message -match 'git push failed') { $reason = 'Git push failed' }
+        elseif ($message -match 'git commit failed') { $reason = 'Git commit failed' }
+        elseif ($message -match 'Rebase conflict') { $reason = 'Rebase conflict' }
+        elseif ($message -match 'Safety gate') { $reason = 'Safety gate blocked' }
+        Write-SyncLog "ERROR: $message"
+        try {
+            Complete-Sync -Outcome Failed -ErrorText $message -ErrorReason $reason -NotificationMessage $reason
+        } catch {
+            Write-SyncLog "ERROR: Could not write sync status: $($_.Exception.Message)"
+        }
+    }
+    throw
 } finally {
-    Pop-Location
-    if ($prevGitPromptSet) {
-        $env:GIT_TERMINAL_PROMPT = $prevGitPromptVal
-    } else {
-        Remove-Item Env:GIT_TERMINAL_PROMPT -ErrorAction SilentlyContinue
-    }
-    if ($prevGcmInteractiveSet) {
-        $env:GCM_INTERACTIVE = $prevGcmInteractiveVal
-    } else {
-        Remove-Item Env:GCM_INTERACTIVE -ErrorAction SilentlyContinue
-    }
-    if ($null -ne $prevEncoding) {
-        try { [Console]::OutputEncoding = $prevEncoding } catch {}
+    if ($locationPushed) { Pop-Location }
+    if ($gitPromptWasSet) { $env:GIT_TERMINAL_PROMPT = $oldGitPrompt } else { Remove-Item Env:GIT_TERMINAL_PROMPT -ErrorAction SilentlyContinue }
+    if ($gcmWasSet) { $env:GCM_INTERACTIVE = $oldGcm } else { Remove-Item Env:GCM_INTERACTIVE -ErrorAction SilentlyContinue }
+    if ($null -ne $oldEncoding) {
+        try { [Console]::OutputEncoding = $oldEncoding } catch {}
     }
 }

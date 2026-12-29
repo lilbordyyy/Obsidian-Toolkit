@@ -5,11 +5,13 @@ PowerShell scripts to back up a local Obsidian vault to GitHub on demand or ever
 ## What It Does
 - Guides first-time Git setup with `Initialize-VaultGit.ps1` (protective `.gitignore`, `git init -b main`, repo-local Git identity, large-file warnings over 50 MB, remote setup, and verified first sync)
 - Commits only when files change (no empty commits)
-- `setup.ps1` defaults to hiding filenames (`-NoFilenames`), while direct `sync-vault-github.ps1` lists up to 4 changed filenames unless `-NoFilenames` is passed
-- Pulls cleanly (`--ff-only`) when local edits are clean
+- Uses `FastForwardOnly` by default. `Rebase` integrates non-conflicting edits. `ConflictCopy` saves local conflict versions as separate files.
+- Checks staged file sizes and common secret formats before committing. Use `.syncignore` for relative paths or globs to exempt selected files from these checks.
+- `setup.ps1` hides filenames in commit messages by default. Direct sync lists up to 4 changed filenames unless `-NoFilenames` is passed.
 - Skips syncing if a detached `HEAD`, merge, rebase, or `.git/index.lock` is active
 - Pushes queued offline commits on the next online run
-- Writes logs to `%LOCALAPPDATA%\ObsidianVaultGitSync\sync.log`
+- Writes logs and health status to `%LOCALAPPDATA%\ObsidianVaultGitSync\sync.log` and `status.json`
+- Sends a desktop alert for a new failure reason and when a failed sync recovers. Use `-NoPopup` to disable alerts.
 
 ## Before You Start (First-Time Setup)
 The fastest path is to open `Start-Setup.cmd` and pick option **3** (Install Hourly Obsidian GitHub Sync task) or option **8** (Bootstrap Vault for Git Sync). `setup.ps1` auto-discovers vaults from `%APPDATA%\Obsidian\obsidian.json` (with manual path fallback) and offers to run the guided Git setup wizard automatically if your vault is not initialized yet. Existing `.gitignore` files are never overwritten unless you explicitly confirm.
@@ -63,7 +65,14 @@ Requires Windows 10 or 11. Run from inside `obsidian-github-sync\`:
 cd obsidian-github-sync
 powershell -ExecutionPolicy Bypass -File .\install-hourly-task.ps1 -VaultPath "C:\path\to\YourVault" -TaskName "ObsidianVaultGitSync" -IntervalHours 1
 ```
-Optional flags: `-Branch main`, `-Remote origin`, `-NoFilenames`.
+Optional flags: `-Branch main`, `-Remote origin`, `-NoFilenames`, `-SyncStrategy FastForwardOnly|Rebase|ConflictCopy`, `-MaxFileMB 95`, `-SkipSafetyGates`, and `-NoPopup`.
+
+Run a sync directly with a different strategy:
+```powershell
+powershell -ExecutionPolicy Bypass -File .\sync-vault-github.ps1 -VaultPath "C:\path\to\YourVault" -SyncStrategy Rebase
+```
+
+`.syncignore` contains one relative path or wildcard pattern per line. Lines starting with `#` are comments. Matching files skip both staged size and secret checks. Safety checks can also be disabled with `-SkipSafetyGates`.
 
 > Do not move or delete this folder after installing, since Task Scheduler points directly to `sync-vault-github.ps1`.
 

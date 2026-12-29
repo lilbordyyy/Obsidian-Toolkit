@@ -21,7 +21,7 @@
 - **Double-Click Setup:** Open `Start-Setup.cmd` for a clean install, uninstall, and run menu — no terminal required.
 - **Vault Setup:** Setup discovers Obsidian vaults, shows live tool and sync status, and provides Sync Now, a sync log viewer, and a guided Git setup wizard.
 - **Unified CLI:** `obsidian-tools.ps1` provides `status`, `check`, `sync`, `convert`, `init`, and configuration commands.
-- **3 Focused Tools:** File Explorer [MarkItDown](https://github.com/microsoft/markitdown) conversion, hourly Task Scheduler GitHub sync, and fast vault health audits.
+- **3 Focused Tools:** File Explorer [MarkItDown](https://github.com/microsoft/markitdown) conversion, hourly Task Scheduler GitHub sync, and vault health audits with optional dry-run-first repairs.
 - **No Extra Obsidian Plugins:** Runs outside Obsidian so your vault stays lean.
 
 ## Quick Start
@@ -41,8 +41,8 @@ Extract this folder into a **permanent location** (for example `C:\Tools\Obsidia
 | [`obsidian-tools.ps1`](obsidian-tools.ps1) | Unified command line for status, health checks, sync, conversion, Git setup, and user configuration. |
 | [`lib/`](lib/) | Shared PowerShell helpers used by the toolkit scripts. |
 | [`markitdown-explorer/`](markitdown-explorer/) | Adds a right-click option in File Explorer to convert `.pdf`, `.docx`, `.pptx`, and `.xlsx` files to Markdown using [MarkItDown](https://github.com/microsoft/markitdown). |
-| [`obsidian-github-sync/`](obsidian-github-sync/) | Backs up your vault to GitHub every hour with Task Scheduler. Skips empty commits and pulls when clean. `setup.ps1` hides filenames by default (`-NoFilenames`), while direct `sync-vault-github.ps1` lists up to 4 changed filenames unless `-NoFilenames` is passed. |
-| [`vault-health-check/`](vault-health-check/) | Checks `.obsidian` JSON files, broken `[[wikilinks]]`, orphan notes, large files, and Git status. |
+| [`obsidian-github-sync/`](obsidian-github-sync/) | Backs up your vault to GitHub every hour with Task Scheduler. It checks staged files for oversized content and common secrets, supports fast-forward, rebase, and conflict-copy sync, and records sync health. |
+| [`vault-health-check/`](vault-health-check/) | Checks vault links, frontmatter, attachments, large files, and Git status. Its separate repair script previews changes first, moves unused attachments to `.trash`, and backs up applied changes. |
 
 Each folder also has its own `README.md` if you want to run a script directly.
 

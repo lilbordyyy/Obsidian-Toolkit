@@ -16,6 +16,7 @@ param(
     [string]$Branch = 'main',
     [string]$Remote = 'origin',
     [string]$ReportPath = '',
+    [string]$SyncStatusPath = '',
     [switch]$Force,
     [ValidateSet('Text', 'Json')]
     [string]$OutputFormat = 'Text'
@@ -413,6 +414,41 @@ $vaultRoot = Get-NormalizedLocalPath -Path (Resolve-Path -LiteralPath $cleanVaul
 $rootPrefixLen = if ($vaultRoot.EndsWith('\')) { $vaultRoot.Length } else { $vaultRoot.Length + 1 }
 
 Write-TextLine "=== Vault Health Check ($runTimestamp) ==="
+$syncHealth = $null
+$syncStatusIsExplicit = -not [string]::IsNullOrWhiteSpace($SyncStatusPath)
+if ($syncStatusIsExplicit) {
+    $resolvedSyncStatusPath = $SyncStatusPath
+} elseif (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+    $resolvedSyncStatusPath = Join-Path $env:LOCALAPPDATA 'ObsidianVaultGitSync\status.json'
+} else {
+    $resolvedSyncStatusPath = ''
+}
+if ($resolvedSyncStatusPath -and (Test-Path -LiteralPath $resolvedSyncStatusPath -PathType Leaf)) {
+    try {
+        $candidateSyncStatus = Get-Content -LiteralPath $resolvedSyncStatusPath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+        $syncVaultPath = [string]$candidateSyncStatus.vaultPath
+        if ($syncStatusIsExplicit -or [string]::Equals($syncVaultPath.TrimEnd('\', '/'), $vaultRoot.TrimEnd('\', '/'), [System.StringComparison]::OrdinalIgnoreCase)) {
+            $syncHealth = $candidateSyncStatus
+            $syncOutcome = if ($syncHealth.outcome) { $syncHealth.outcome } else { 'Unknown' }
+            $syncTag = if ($syncOutcome -in @('Failed', 'Blocked') -or [int]$syncHealth.consecutiveFailures -gt 0) {
+                $warns++
+                'WARN'
+            } elseif ($syncOutcome -in @('Success', 'NoChanges')) {
+                'PASS'
+            } else {
+                'INFO'
+            }
+            $syncLine = "[$syncTag] Vault sync: $syncOutcome"
+            if ([int]$syncHealth.consecutiveFailures -gt 0) {
+                $syncLine += " ($($syncHealth.consecutiveFailures) consecutive failure(s))"
+            }
+            if ($syncHealth.lastErrorReason) { $syncLine += " - $($syncHealth.lastErrorReason)" }
+            Write-TextLine $syncLine
+        }
+    } catch {
+        Write-TextLine "[WARN] Vault sync status could not be read: $($_.Exception.Message)"
+    }
+}
 
 # Single pruned directory walk (never descends into .git or .trash)
 $limitBytes = [int64]$MaxFileSizeMB * 1MB
@@ -854,6 +890,7 @@ if ($needContentScan) {
                 if ($rawDest.Length -eq 0) { continue }
                 if ($rawDest.StartsWith('#', $ord)) { continue }
                 if ($rxExternalScheme.IsMatch($rawDest)) { continue }
+                $hasUnencodedSpaces = (-not $rawInner.StartsWith('<', $ord)) -and ($rawDest.IndexOf(' ', $ord) -ge 0)
 
                 $openBrace = $rawDest.IndexOf('{{', $ord)
                 if ($openBrace -ge 0 -and $rawDest.IndexOf('}}', $openBrace + 2, $ord) -ge 0) { continue }
@@ -896,6 +933,14 @@ if ($needContentScan) {
                             })
                         }
                     } else {
+                        if ($RecordLinkFindings -and $hasUnencodedSpaces) {
+                            $brokenMdLinks.Add([PSCustomObject]@{
+                                Source  = $SourceRelPath
+                                Target  = $rawDest
+                                RawLink = $rawFull
+                                Display = "$SourceRelPath -> $rawFull"
+                            })
+                        }
                         if ($TrackNotes) {
                             Register-NoteRef -Target $resolvedTarget -SourceRelNoExt $SourceRelNoExt -ExactOnly $true
                         }
@@ -907,16 +952,40 @@ if ($needContentScan) {
                 # Plain relative path: check relative to current folder first, then vault root, then shortest-path
                 $relCandidate = Resolve-RelativeVaultPath -ParentParts $ParentParts -Target $target
                 if ($null -ne $relCandidate -and $exactVaultTargets.Contains($relCandidate)) {
+                    if ($RecordLinkFindings -and $hasUnencodedSpaces) {
+                        $brokenMdLinks.Add([PSCustomObject]@{
+                            Source  = $SourceRelPath
+                            Target  = $rawDest
+                            RawLink = $rawFull
+                            Display = "$SourceRelPath -> $rawFull"
+                        })
+                    }
                     if ($TrackNotes) {
                         Register-NoteRef -Target $relCandidate -SourceRelNoExt $SourceRelNoExt -ExactOnly $true
                     }
                     Register-AttachmentRef -Target $relCandidate -ExactOnly $true
                 } elseif ($exactVaultTargets.Contains($target)) {
+                    if ($RecordLinkFindings -and $hasUnencodedSpaces) {
+                        $brokenMdLinks.Add([PSCustomObject]@{
+                            Source  = $SourceRelPath
+                            Target  = $rawDest
+                            RawLink = $rawFull
+                            Display = "$SourceRelPath -> $rawFull"
+                        })
+                    }
                     if ($TrackNotes) {
                         Register-NoteRef -Target $target -SourceRelNoExt $SourceRelNoExt -ExactOnly $true
                     }
                     Register-AttachmentRef -Target $target -ExactOnly $true
                 } elseif ($validTargets.Contains($target)) {
+                    if ($RecordLinkFindings -and $hasUnencodedSpaces) {
+                        $brokenMdLinks.Add([PSCustomObject]@{
+                            Source  = $SourceRelPath
+                            Target  = $rawDest
+                            RawLink = $rawFull
+                            Display = "$SourceRelPath -> $rawFull"
+                        })
+                    }
                     if ($TrackNotes) {
                         Register-NoteRef -Target $target -SourceRelNoExt $SourceRelNoExt -ExactOnly $false
                     }
@@ -1530,6 +1599,7 @@ if ($isJson) {
             backup             = $backupCheck
             requiredFiles      = $requiredCheck
             git                = $gitCheck
+            sync               = $syncHealth
         }
     }
     Write-Output ($resultObj | ConvertTo-Json -Depth 6)
