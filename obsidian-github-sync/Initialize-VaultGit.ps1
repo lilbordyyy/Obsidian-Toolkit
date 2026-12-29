@@ -17,84 +17,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSScriptRoot '..\lib\ObsidianTools.Common.psm1') -Force
 $invCulture = [System.Globalization.CultureInfo]::InvariantCulture
-
-function Find-Git {
-    $candidates = @(
-        'C:\Program Files\Git\cmd\git.exe',
-        'C:\Program Files (x86)\Git\cmd\git.exe',
-        (Join-Path $env:LOCALAPPDATA 'Programs\Git\cmd\git.exe')
-    )
-    foreach ($candidate in $candidates) {
-        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $candidate }
-    }
-    $command = Get-Command git -ErrorAction SilentlyContinue
-    if ($command) { return $command.Source }
-    throw 'Git not found. Install Git for Windows from https://git-scm.com/download/win'
-}
-
-function Invoke-GitCapture {
-    param(
-        [string]$GitExe,
-        [string[]]$GitArgs
-    )
-    $previousPreference = $ErrorActionPreference
-    $output = @()
-    $exitCode = $null
-    $ErrorActionPreference = 'Continue'
-    try {
-        $output = & $GitExe @GitArgs 2>&1
-        $exitCode = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $previousPreference
-    }
-    if ($null -eq $exitCode) {
-        throw "Git did not return an exit code for: git $($GitArgs -join ' ')"
-    }
-    return [PSCustomObject]@{
-        ExitCode = [int]$exitCode
-        Output   = @($output)
-    }
-}
-
-function Invoke-GitCaptureWithUtf8OutputEncoding {
-    param(
-        [string]$GitExe,
-        [string[]]$GitArgs
-    )
-    $previousOutputEncoding = $null
-    try {
-        try {
-            $previousOutputEncoding = [Console]::OutputEncoding
-            [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-        } catch {
-            $previousOutputEncoding = $null
-        }
-        return (Invoke-GitCapture -GitExe $GitExe -GitArgs $GitArgs)
-    } finally {
-        if ($null -ne $previousOutputEncoding) {
-            try {
-                [Console]::OutputEncoding = $previousOutputEncoding
-            } catch {
-                Write-Warning "Could not restore console output encoding: $($_.Exception.Message)"
-            }
-        }
-    }
-}
-
-function Get-NormalizedLocalPath {
-    param([string]$Path)
-    $cleaned = $Path.Trim().Replace('/', '\')
-    if ($cleaned -match '^[A-Za-z]:\\*$') {
-        return ($cleaned.Substring(0, 2) + '\')
-    }
-    $normalized = [System.IO.Path]::GetFullPath($cleaned)
-    $root = [System.IO.Path]::GetPathRoot($normalized)
-    if (-not [string]::Equals($normalized, $root, [System.StringComparison]::OrdinalIgnoreCase)) {
-        $normalized = $normalized.TrimEnd('\', '/')
-    }
-    return $normalized
-}
 
 function Write-InitMessage {
     param(
@@ -134,12 +58,8 @@ function Get-GitValue {
     return (($result.Output | Out-String).Trim())
 }
 
-if ($Branch -notmatch '^[A-Za-z0-9][A-Za-z0-9._/-]*$' -or $Branch -match '\.\.' -or $Branch.EndsWith('.') -or $Branch.EndsWith('/')) {
-    throw "Invalid branch name '$Branch'. Allowed characters: letters, digits, ., _, /, - (must start with letter/digit, no '..', trailing '.' or '/')."
-}
-if ($Remote -notmatch '^[A-Za-z0-9][A-Za-z0-9._/-]*$' -or $Remote -match '\.\.' -or $Remote.EndsWith('.') -or $Remote.EndsWith('/')) {
-    throw "Invalid remote name '$Remote'. Allowed characters: letters, digits, ., _, /, - (must start with letter/digit, no '..', trailing '.' or '/')."
-}
+[void](Assert-GitRefName -Name $Branch -Kind branch)
+[void](Assert-GitRefName -Name $Remote -Kind remote)
 $UserName = if ([string]::IsNullOrWhiteSpace($UserName)) { '' } else { $UserName.Trim() }
 $UserEmail = if ([string]::IsNullOrWhiteSpace($UserEmail)) { '' } else { $UserEmail.Trim() }
 $RemoteUrl = if ([string]::IsNullOrWhiteSpace($RemoteUrl)) { '' } else { $RemoteUrl.Trim() }
@@ -147,19 +67,11 @@ if (-not [string]::IsNullOrWhiteSpace($RemoteUrl) -and $RemoteUrl.StartsWith('-'
     throw 'RemoteUrl cannot begin with a hyphen.'
 }
 
-$cleanVault = $VaultPath.Trim().Trim('"', "'")
-if ($cleanVault -match '^[A-Za-z]:[/\\]*$') {
-    $cleanVault = $cleanVault.Substring(0, 2) + '\'
-} else {
-    $cleanVault = $cleanVault.TrimEnd('\', '/')
-}
+$cleanVault = Format-NormalizedPath -RawPath $VaultPath
 if (-not (Test-Path -LiteralPath $cleanVault -PathType Container)) {
     throw "Vault folder not found: $cleanVault"
 }
-$resolvedVault = (Resolve-Path -LiteralPath $cleanVault).ProviderPath
-if ($resolvedVault -notmatch '^[A-Za-z]:\\$') {
-    $resolvedVault = $resolvedVault.TrimEnd('\', '/')
-}
+$resolvedVault = Get-NormalizedLocalPath -Path (Resolve-Path -LiteralPath $cleanVault).ProviderPath
 
 $gitignorePath = Join-Path $resolvedVault '.gitignore'
 $recommendedGitignore = @(
@@ -181,7 +93,7 @@ if ($WhatIfPreference -or -not $PSCmdlet.ShouldProcess($resolvedVault, 'Initiali
     return
 }
 
-$git = Find-Git
+$git = Find-Git -ThrowIfMissing
 $existingGit = Test-Path -LiteralPath (Join-Path $resolvedVault '.git')
 if ($existingGit) {
     $headResult = Invoke-GitCapture -GitExe $git -GitArgs @('-C', $resolvedVault, 'symbolic-ref', '-q', 'HEAD')

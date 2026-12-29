@@ -22,7 +22,7 @@ jobs:
       - name: Check ASCII & .cmd CRLF invariants
         shell: pwsh
         run: |
-          $files = Get-ChildItem -Recurse -File | Where-Object { $_.Extension -in '.ps1', '.cmd' }
+          $files = Get-ChildItem -Recurse -File | Where-Object { $_.Extension -in '.ps1', '.psm1', '.cmd' }
           $errors = @()
           foreach ($file in $files) {
             $bytes = [System.IO.File]::ReadAllBytes($file.FullName)
@@ -47,10 +47,10 @@ jobs:
           }
           Write-Host "OK (ASCII & CRLF): $($files.Count) file(s) checked"
 
-      - name: Parse all .ps1 files (PowerShell 7)
+      - name: Parse all PowerShell files (PowerShell 7)
         shell: pwsh
         run: |
-          $files = Get-ChildItem -Recurse -Filter '*.ps1' -File
+          $files = Get-ChildItem -Recurse -File | Where-Object { $_.Extension -in '.ps1', '.psm1' }
           $errors = @()
           foreach ($file in $files) {
             $parseErrors = $null
@@ -69,10 +69,10 @@ jobs:
             exit 1
           }
 
-      - name: Parse all .ps1 files (Windows PowerShell 5.1)
+      - name: Parse all PowerShell files (Windows PowerShell 5.1)
         shell: powershell
         run: |
-          $files = Get-ChildItem -Recurse -Filter '*.ps1' -File
+          $files = Get-ChildItem -Recurse -File | Where-Object { $_.Extension -in '.ps1', '.psm1' }
           $errors = @()
           foreach ($file in $files) {
             $parseErrors = $null

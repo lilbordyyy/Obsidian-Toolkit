@@ -8,6 +8,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSScriptRoot '..\lib\ObsidianTools.Common.psm1') -Force
 
 function Write-SyncLog {
     param([string]$Message)
@@ -33,48 +34,6 @@ function Write-SyncLog {
             # Do not fail sync if logging cannot write
         }
     }
-}
-
-function Find-Git {
-    $candidates = @(
-        'C:\Program Files\Git\cmd\git.exe',
-        'C:\Program Files (x86)\Git\cmd\git.exe',
-        (Join-Path $env:LOCALAPPDATA 'Programs\Git\cmd\git.exe')
-    )
-    foreach ($c in $candidates) {
-        if ($c -and (Test-Path -LiteralPath $c)) { return $c }
-    }
-    $cmd = Get-Command git -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
-    throw 'Git not found. Install Git for Windows from https://git-scm.com/download/win'
-}
-
-function Invoke-GitCapture {
-    param([string]$GitExe, [string[]]$GitArgs)
-    $prevErr = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        $output = & $GitExe @GitArgs 2>&1
-        return [PSCustomObject]@{
-            ExitCode = $LASTEXITCODE
-            Output   = $output
-        }
-    } finally {
-        $ErrorActionPreference = $prevErr
-    }
-}
-
-function Get-NormalizedLocalPath {
-    param([string]$Path)
-    $cleaned = $Path.Trim().Replace('/', '\')
-    if ($cleaned -match '^[A-Za-z]:\\*$') {
-        return ($cleaned.Substring(0, 2) + '\')
-    }
-    $norm = [System.IO.Path]::GetFullPath($cleaned)
-    if ($norm -notmatch '^[A-Za-z]:\\$') {
-        $norm = $norm.TrimEnd('\', '/')
-    }
-    return $norm
 }
 
 function Expand-ShortPathSegments {
@@ -106,30 +65,28 @@ function Expand-ShortPathSegments {
     }
 }
 
-if ($Branch -notmatch '^[A-Za-z0-9][A-Za-z0-9._/-]*$' -or $Branch -match '\.\.' -or $Branch.EndsWith('.') -or $Branch.EndsWith('/')) {
+try {
+    [void](Assert-GitRefName -Name $Branch -Kind branch)
+} catch {
     Write-SyncLog "ERROR: Invalid branch name '$Branch'."
-    throw "Invalid branch name '$Branch'. Allowed characters: letters, digits, ., _, /, - (must start with letter/digit, no '..', trailing '.' or '/')."
+    throw
 }
-if ($Remote -notmatch '^[A-Za-z0-9][A-Za-z0-9._/-]*$' -or $Remote -match '\.\.' -or $Remote.EndsWith('.') -or $Remote.EndsWith('/')) {
+try {
+    [void](Assert-GitRefName -Name $Remote -Kind remote)
+} catch {
     Write-SyncLog "ERROR: Invalid remote name '$Remote'."
-    throw "Invalid remote name '$Remote'. Allowed characters: letters, digits, ., _, /, - (must start with letter/digit, no '..', trailing '.' or '/')."
+    throw
 }
 
-$git = Find-Git
+$git = Find-Git -ThrowIfMissing
 
-$cleanVault = $VaultPath.Trim().Trim('"', "'")
-if ($cleanVault -match '^[A-Za-z]:[/\\]*$') {
-    $cleanVault = $cleanVault.Substring(0, 2) + '\'
-} else {
-    $cleanVault = $cleanVault.TrimEnd('\', '/')
-}
+$cleanVault = Format-NormalizedPath -RawPath $VaultPath
 if (-not (Test-Path -LiteralPath $cleanVault -PathType Container)) {
     Write-SyncLog "ERROR: Vault folder not found: $cleanVault"
     throw "Vault folder not found: $cleanVault"
 }
 
-$resolvedVault = (Resolve-Path -LiteralPath $cleanVault).ProviderPath
-if ($resolvedVault -notmatch '^[A-Za-z]:\\$') { $resolvedVault = $resolvedVault.TrimEnd('\', '/') }
+$resolvedVault = Get-NormalizedLocalPath -Path (Resolve-Path -LiteralPath $cleanVault).ProviderPath
 
 $prevRevParseEnc = $null
 try {

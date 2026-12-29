@@ -6,6 +6,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSScriptRoot 'lib\ObsidianTools.Common.psm1') -Force
 
 function Invoke-Safe {
     param([scriptblock]$Action)
@@ -16,269 +17,10 @@ function Invoke-Safe {
     }
 }
 
-function Format-CleanPath {
-    param([string]$RawPath)
-    if ($null -eq $RawPath) { return '' }
-    $cleaned = $RawPath.Trim().Trim('"', "'")
-    if (-not $cleaned) { return '' }
-    if ($cleaned -match '^[A-Za-z]:[/\\]*$') {
-        return ($cleaned.Substring(0, 2) + '\')
-    }
-    return $cleaned.TrimEnd('\', '/')
-}
-
 function Read-CleanPath {
     param([string]$Prompt)
     $raw = Read-Host $Prompt
-    return (Format-CleanPath -RawPath $raw)
-}
-
-function Find-Git {
-    $candidates = @(
-        'C:\Program Files\Git\cmd\git.exe',
-        'C:\Program Files (x86)\Git\cmd\git.exe',
-        (Join-Path $env:LOCALAPPDATA 'Programs\Git\cmd\git.exe')
-    )
-    foreach ($candidate in $candidates) {
-        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $candidate }
-    }
-    $cmd = Get-Command git -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
-    return $null
-}
-
-function Find-MarkItDown {
-    $cmd = Get-Command markitdown -CommandType Application -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
-    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
-        $localExe = Join-Path $env:USERPROFILE '.local\bin\markitdown.exe'
-        if (Test-Path -LiteralPath $localExe -PathType Leaf) { return $localExe }
-    }
-    return $null
-}
-
-function Invoke-GitCapture {
-    param(
-        [string]$GitExe,
-        [string[]]$GitArgs
-    )
-    $previousPreference = $ErrorActionPreference
-    $output = @()
-    $exitCode = $null
-    $ErrorActionPreference = 'Continue'
-    try {
-        $output = & $GitExe @GitArgs 2>&1
-        $exitCode = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $previousPreference
-    }
-    if ($null -eq $exitCode) {
-        throw "Git did not return an exit code for: git $($GitArgs -join ' ')"
-    }
-    return [PSCustomObject]@{
-        ExitCode = [int]$exitCode
-        Output   = @($output)
-    }
-}
-
-function Get-VaultDisplayName {
-    param([string]$VaultPath)
-    if ($VaultPath -match '^[A-Za-z]:\\$') { return $VaultPath }
-    $leaf = [System.IO.Path]::GetFileName($VaultPath.TrimEnd('\', '/'))
-    if ([string]::IsNullOrWhiteSpace($leaf)) { return $VaultPath }
-    return $leaf
-}
-
-function Get-MapValue {
-    param(
-        $Container,
-        [string]$Key
-    )
-    if ($null -eq $Container) { return $null }
-    if ($Container -is [System.Collections.IDictionary]) {
-        if ($null -ne $Container.PSObject.Methods['ContainsKey']) {
-            if ($Container.ContainsKey($Key)) { return $Container[$Key] }
-            return $null
-        }
-        if ($Container.Contains($Key)) { return $Container[$Key] }
-        return $null
-    }
-    $prop = $Container.PSObject.Properties[$Key]
-    if ($null -ne $prop) { return $prop.Value }
-    return $null
-}
-
-function Get-DiscoveredVaults {
-    if ([string]::IsNullOrWhiteSpace($env:APPDATA)) { return @() }
-    try {
-        $settingsPath = Join-Path $env:APPDATA 'Obsidian\obsidian.json'
-        if (-not (Test-Path -LiteralPath $settingsPath -PathType Leaf)) { return @() }
-        $jsonText = [System.IO.File]::ReadAllText($settingsPath, [System.Text.Encoding]::UTF8)
-        if ([string]::IsNullOrWhiteSpace($jsonText)) { return @() }
-
-        $entries = New-Object 'System.Collections.Generic.List[object]'
-        $jsonDocType = 'System.Text.Json.JsonDocument' -as [type]
-        if ($null -eq $jsonDocType) {
-            $jsonDocType = 'System.Text.Json.JsonDocument, System.Text.Json' -as [type]
-        }
-
-        if ($null -ne $jsonDocType) {
-            $document = $jsonDocType::Parse($jsonText)
-            try {
-                $root = $document.RootElement
-                if ($root.ValueKind.ToString() -eq 'Object') {
-                    foreach ($rootProp in $root.EnumerateObject()) {
-                        if ($rootProp.Name -cne 'vaults' -or $rootProp.Value.ValueKind.ToString() -ne 'Object') { continue }
-                        foreach ($vaultElement in $rootProp.Value.EnumerateObject()) {
-                            $value = $vaultElement.Value
-                            if ($value.ValueKind.ToString() -ne 'Object') { continue }
-                            $rawVaultPath = $null
-                            $open = $false
-                            $timestamp = [int64]0
-                            foreach ($fieldProp in $value.EnumerateObject()) {
-                                if ($fieldProp.Name -ceq 'path' -and $fieldProp.Value.ValueKind.ToString() -eq 'String') {
-                                    $rawVaultPath = $fieldProp.Value.GetString()
-                                } elseif ($fieldProp.Name -ceq 'open' -and ($fieldProp.Value.ValueKind.ToString() -eq 'True' -or $fieldProp.Value.ValueKind.ToString() -eq 'False')) {
-                                    $open = $fieldProp.Value.GetBoolean()
-                                } elseif ($fieldProp.Name -ceq 'ts' -and $fieldProp.Value.ValueKind.ToString() -eq 'Number') {
-                                    $tmpTs = [int64]0
-                                    if ($fieldProp.Value.TryGetInt64([ref]$tmpTs)) {
-                                        $timestamp = $tmpTs
-                                    }
-                                }
-                            }
-                            if ([string]::IsNullOrWhiteSpace($rawVaultPath)) { continue }
-                            $vaultPath = Format-CleanPath -RawPath $rawVaultPath
-                            if (-not $vaultPath) { continue }
-                            $entries.Add([PSCustomObject]@{
-                                Name      = (Get-VaultDisplayName -VaultPath $vaultPath)
-                                Path      = $vaultPath
-                                Open      = $open
-                                Timestamp = $timestamp
-                            })
-                        }
-                    }
-                }
-            } finally {
-                $document.Dispose()
-            }
-        } else {
-            $parsed = $null
-            try {
-                Add-Type -AssemblyName System.Web.Extensions -ErrorAction Stop
-                $serializer = New-Object System.Web.Script.Serialization.JavaScriptSerializer
-                $serializer.MaxJsonLength = [int]::MaxValue
-                $parsed = $serializer.DeserializeObject($jsonText)
-            } catch {
-                $parsed = ConvertFrom-Json -InputObject $jsonText -ErrorAction Stop
-            }
-
-            $vaultEntries = Get-MapValue -Container $parsed -Key 'vaults'
-
-            $rawItems = New-Object 'System.Collections.Generic.List[object]'
-            if ($vaultEntries -is [System.Collections.IDictionary]) {
-                foreach ($ve in $vaultEntries.GetEnumerator()) {
-                    $rawItems.Add($ve.Value)
-                }
-            } elseif ($null -ne $vaultEntries) {
-                foreach ($prop in @($vaultEntries.PSObject.Properties)) {
-                    $rawItems.Add($prop.Value)
-                }
-            }
-
-            foreach ($value in $rawItems) {
-                if ($null -eq $value) { continue }
-                $rawVaultPath = Get-MapValue -Container $value -Key 'path'
-                $rawOpen = Get-MapValue -Container $value -Key 'open'
-                $rawTs = Get-MapValue -Container $value -Key 'ts'
-                $open = if ($rawOpen -is [bool]) { $rawOpen } else { $false }
-                $timestamp = [long]0
-                if ($null -ne $rawTs) {
-                    [void][long]::TryParse(
-                        [string]$rawTs,
-                        [System.Globalization.NumberStyles]::Integer,
-                        [System.Globalization.CultureInfo]::InvariantCulture,
-                        [ref]$timestamp
-                    )
-                }
-                if (-not ($rawVaultPath -is [string])) { continue }
-                $vaultPath = Format-CleanPath -RawPath $rawVaultPath
-                if (-not $vaultPath) { continue }
-                $entries.Add([PSCustomObject]@{
-                    Name      = (Get-VaultDisplayName -VaultPath $vaultPath)
-                    Path      = $vaultPath
-                    Open      = $open
-                    Timestamp = $timestamp
-                })
-            }
-        }
-
-        $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-        $existing = New-Object 'System.Collections.Generic.List[object]'
-        foreach ($entry in $entries) {
-            if (-not (Test-Path -LiteralPath $entry.Path -PathType Container)) { continue }
-            $normKey = $entry.Path.Replace('/', '\')
-            if ($seen.Add($normKey)) { $existing.Add($entry) }
-        }
-        return @($existing | Sort-Object @{ Expression = 'Open'; Descending = $true }, @{ Expression = 'Timestamp'; Descending = $true }, @{ Expression = 'Name'; Descending = $false })
-    } catch {
-        return @()
-    }
-}
-
-function Get-InstalledSyncTasks {
-    $tasks = New-Object 'System.Collections.Generic.List[object]'
-    try {
-        $schedule = New-Object -ComObject Schedule.Service
-        $schedule.Connect()
-        $rootFolder = $schedule.GetFolder('\')
-        foreach ($task in $rootFolder.GetTasks(1)) {
-            $isSyncTask = $false
-            try {
-                foreach ($action in $task.Definition.Actions) {
-                    if ([int]$action.Type -ne 0) { continue }
-                    $actArgs = [string]$action.Arguments
-                    if ($actArgs -match '(?i)sync-vault-github\.ps1') {
-                        $isSyncTask = $true
-                        break
-                    }
-                }
-            } catch {}
-            if (-not $isSyncTask -and $task.Name -notmatch '(?i)obsidian.*sync|sync.*obsidian') { continue }
-            $stateNames = @{
-                0 = 'Unknown'
-                1 = 'Disabled'
-                2 = 'Queued'
-                3 = 'Ready'
-                4 = 'Running'
-            }
-            $stateNumber = [int]$task.State
-            $state = if ($stateNames.ContainsKey($stateNumber)) { $stateNames[$stateNumber] } else { $stateNumber.ToString() }
-            $lastResult = $null
-            try { $lastResult = [int64]$task.LastTaskResult } catch {}
-            $lastResultText = if ($state -eq 'Disabled') {
-                if ($null -ne $lastResult) { "Last result: $lastResult" } else { 'Last result: unknown' }
-            } elseif ($null -ne $lastResult -and $lastResult -eq 267011) {
-                'Has not run yet (267011)'
-            } elseif ($null -ne $lastResult -and $lastResult -eq 0) {
-                'Last result: 0 (OK)'
-            } elseif ($null -ne $lastResult) {
-                "Last result: $lastResult"
-            } else {
-                'Last result: unknown'
-            }
-            $tasks.Add([PSCustomObject]@{
-                Name           = [string]$task.Name
-                Task           = $task
-                State          = $state
-                LastResult     = $lastResult
-                LastResultText = $lastResultText
-            })
-        }
-    } catch {
-        Write-Host "[WARN] Scheduled task status unavailable: $($_.Exception.Message)" -ForegroundColor Yellow
-    }
-    return @($tasks | Sort-Object Name)
+    return (Format-NormalizedPath -RawPath $raw)
 }
 
 function Write-StatusHeader {
@@ -350,7 +92,7 @@ function Get-VaultPathFromPicker {
     if ($selection -match '^(?i:m)$') {
         return (Read-CleanPath $ManualPrompt)
     }
-    $directPath = Format-CleanPath -RawPath $selection
+    $directPath = Format-NormalizedPath -RawPath $selection
     if ($directPath -match '^[A-Za-z]:[/\\]' -or $directPath.StartsWith('\\', [System.StringComparison]::Ordinal)) {
         return $directPath
     }
@@ -415,8 +157,9 @@ while ($true) {
     Write-Host '6. Sync Vault Now'
     Write-Host '7. View Sync Log'
     Write-Host '8. Bootstrap Vault for Git Sync'
+    Write-Host '9. Manage the optional otw PATH shim'
     Write-Host '0. Exit'
-    $choice = Read-Host 'Select an option (0-8)'
+    $choice = Read-Host 'Select an option (0-9)'
     if ($null -eq $choice) {
         Write-Host 'Goodbye.'
         return
@@ -427,7 +170,33 @@ while ($true) {
             Invoke-Safe {
                 $scriptPath = Join-Path $PSScriptRoot 'markitdown-explorer\install-context-menu.ps1'
                 if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { throw 'MarkItDown installer is not present next to setup.ps1.' }
-                & $scriptPath
+                $outputDir = ''
+                if ($discoveredVaults.Count -gt 0) {
+                    Write-Host 'Optional output inbox vaults:'
+                    for ($index = 0; $index -lt $discoveredVaults.Count; $index++) {
+                        Write-Host "[$($index + 1)] $($discoveredVaults[$index].Name) ($($discoveredVaults[$index].Path))"
+                    }
+                    $inboxSelection = Read-Host 'Select an output inbox number, or press Enter to save beside each source file'
+                    if ($inboxSelection -match '^[0-9]+$') {
+                        $inboxNumber = [int]$inboxSelection
+                        if ($inboxNumber -gt 0 -and $inboxNumber -le $discoveredVaults.Count) {
+                            $outputDir = [string]$discoveredVaults[$inboxNumber - 1].Path
+                        } elseif ($inboxNumber -ne 0) {
+                            throw 'Output inbox number is not in the discovered vault list.'
+                        }
+                    } elseif (-not [string]::IsNullOrWhiteSpace($inboxSelection)) {
+                        throw 'Enter a listed output inbox number or press Enter to skip.'
+                    }
+                }
+                $frontmatter = (Read-Host 'Add YAML frontmatter to converted notes? (y/N)') -match '^(?i:y|yes)$'
+                $includeExtra = (Read-Host 'Include EPUB, HTML, and CSV formats? (y/N)') -match '^(?i:y|yes)$'
+                $recursive = (Read-Host 'Convert files in subfolders too? (y/N)') -match '^(?i:y|yes)$'
+                $installArguments = @{}
+                if ($outputDir) { $installArguments.OutputDir = $outputDir }
+                if ($frontmatter) { $installArguments.Frontmatter = $true }
+                if ($includeExtra) { $installArguments.IncludeExtraFormats = $true }
+                if ($recursive) { $installArguments.Recursive = $true }
+                & $scriptPath @installArguments
             }
         }
         '2' {
@@ -501,7 +270,13 @@ while ($true) {
                 if (-not (Test-Path -LiteralPath $vaultPath -PathType Container)) { throw "Vault folder not found: $vaultPath" }
                 $scriptPath = Join-Path $PSScriptRoot 'vault-health-check\Test-VaultHealth.ps1'
                 if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { throw 'Vault health checker is not present next to setup.ps1.' }
-                & $scriptPath -VaultPath $vaultPath
+                $saveReport = Read-Host 'Save a Markdown checklist report into this vault? (y/N)'
+                if ($saveReport -match '^(?i:y|yes)$') {
+                    $reportPath = Join-Path $vaultPath 'Vault Health Report.md'
+                    & $scriptPath -VaultPath $vaultPath -ReportPath $reportPath
+                } else {
+                    & $scriptPath -VaultPath $vaultPath
+                }
             }
         }
         '6' {
@@ -579,12 +354,24 @@ while ($true) {
                 & $scriptPath -VaultPath $vaultPath -NoFilenames -LogPath $SyncLogPath
             }
         }
+        '9' {
+            Invoke-Safe {
+                $action = Read-Host 'Install or remove the optional otw PATH shim? (I/U, 0 to cancel)'
+                if ($action -match '^(?i:i|install)$') {
+                    & (Join-Path $PSScriptRoot 'obsidian-tools.ps1') install-shim
+                } elseif ($action -match '^(?i:u|uninstall)$') {
+                    & (Join-Path $PSScriptRoot 'obsidian-tools.ps1') uninstall-shim
+                } elseif ($action -ne '0' -and -not [string]::IsNullOrWhiteSpace($action)) {
+                    throw 'Enter I to install, U to remove, or 0 to cancel.'
+                }
+            }
+        }
         '0' {
             Write-Host 'Goodbye.'
             return
         }
         default {
-            Write-Host 'Invalid choice. Enter 0-8.' -ForegroundColor Yellow
+            Write-Host 'Invalid choice. Enter 0-9.' -ForegroundColor Yellow
         }
     }
 }

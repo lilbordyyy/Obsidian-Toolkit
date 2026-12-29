@@ -4,25 +4,12 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSScriptRoot '..\lib\ObsidianTools.Common.psm1') -Force
 
-if ([string]::IsNullOrWhiteSpace($TaskName) -or $TaskName -notmatch '^[A-Za-z0-9._ -]+$') {
-    throw "Invalid task name '$TaskName'. Allowed characters: letters, digits, spaces, ., _, - (no slashes)."
-}
-
-$sched = New-Object -ComObject Schedule.Service
-$sched.Connect()
-$folder = $sched.GetFolder('\')
-$task = $null
-try {
-    $task = $folder.GetTask($TaskName)
-} catch {
-    $task = $null
-}
-if ($null -ne $task) {
-    if ($PSCmdlet.ShouldProcess($TaskName, "Remove scheduled task '$TaskName'")) {
-        $folder.DeleteTask($TaskName, 0)
-        Write-Output "Removed scheduled task '$TaskName'."
-    }
-} else {
+[void](Assert-TaskName -Name $TaskName)
+$status = Remove-RootScheduledTask -TaskName $TaskName -WhatIf:$WhatIfPreference -Confirm:$ConfirmPreference
+if ($status -eq 'Removed') {
+    Write-Output "Removed scheduled task '$TaskName'."
+} elseif ($status -eq 'NotFound') {
     Write-Output "Scheduled task '$TaskName' not found."
 }

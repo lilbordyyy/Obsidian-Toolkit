@@ -11,51 +11,26 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-
-function Find-Git {
-    $candidates = @(
-        'C:\Program Files\Git\cmd\git.exe',
-        'C:\Program Files (x86)\Git\cmd\git.exe',
-        (Join-Path $env:LOCALAPPDATA 'Programs\Git\cmd\git.exe')
-    )
-    foreach ($c in $candidates) {
-        if ($c -and (Test-Path -LiteralPath $c)) { return $c }
-    }
-    $cmd = Get-Command git -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
-    throw 'Git not found. Install Git for Windows from https://git-scm.com/download/win'
-}
+Import-Module (Join-Path $PSScriptRoot '..\lib\ObsidianTools.Common.psm1') -Force
 
 $syncScript = Join-Path $PSScriptRoot 'sync-vault-github.ps1'
 if (-not (Test-Path -LiteralPath $syncScript)) {
     throw "sync-vault-github.ps1 not found at $syncScript"
 }
-if ([string]::IsNullOrWhiteSpace($TaskName) -or $TaskName -notmatch '^[A-Za-z0-9._ -]+$') {
-    throw "Invalid task name '$TaskName'. Allowed characters: letters, digits, spaces, ., _, - (no slashes)."
-}
-if ($Branch -notmatch '^[A-Za-z0-9][A-Za-z0-9._/-]*$' -or $Branch -match '\.\.' -or $Branch.EndsWith('.') -or $Branch.EndsWith('/')) {
-    throw "Invalid branch name '$Branch'. Allowed characters: letters, digits, ., _, /, - (must start with letter/digit, no '..', trailing '.' or '/')."
-}
-if ($Remote -notmatch '^[A-Za-z0-9][A-Za-z0-9._/-]*$' -or $Remote -match '\.\.' -or $Remote.EndsWith('.') -or $Remote.EndsWith('/')) {
-    throw "Invalid remote name '$Remote'. Allowed characters: letters, digits, ., _, /, - (must start with letter/digit, no '..', trailing '.' or '/')."
-}
+[void](Assert-TaskName -Name $TaskName)
+[void](Assert-GitRefName -Name $Branch -Kind branch)
+[void](Assert-GitRefName -Name $Remote -Kind remote)
 
-$cleanVault = $VaultPath.Trim().Trim('"', "'")
-if ($cleanVault -match '^[A-Za-z]:[/\\]*$') {
-    $cleanVault = $cleanVault.Substring(0, 2) + '\'
-} else {
-    $cleanVault = $cleanVault.TrimEnd('\', '/')
-}
+$cleanVault = Format-NormalizedPath -RawPath $VaultPath
 if (-not (Test-Path -LiteralPath $cleanVault -PathType Container)) {
     throw "Vault folder not found: $cleanVault"
 }
-$resolvedVault = (Resolve-Path -LiteralPath $cleanVault).ProviderPath
-if ($resolvedVault -notmatch '^[A-Za-z]:\\$') { $resolvedVault = $resolvedVault.TrimEnd('\', '/') }
+$resolvedVault = Get-NormalizedLocalPath -Path (Resolve-Path -LiteralPath $cleanVault).ProviderPath
 if (-not (Test-Path -LiteralPath (Join-Path $resolvedVault '.git'))) {
     throw "Git repository not found at: $resolvedVault. Run 'git init -b main' and add an 'origin' remote first."
 }
 
-$git = Find-Git
+$git = Find-Git -ThrowIfMissing
 Push-Location -LiteralPath $resolvedVault
 try {
     $prevErr = $ErrorActionPreference
