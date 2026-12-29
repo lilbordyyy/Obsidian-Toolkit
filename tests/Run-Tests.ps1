@@ -2633,7 +2633,7 @@ Write-Output "MOCK_RECURSIVE=$($Recursive.IsPresent)"
             $prevEap = $ErrorActionPreference
             $ErrorActionPreference = 'Continue'
             try {
-                & git init --bare $remote 2>&1 | Out-Null
+                & git init --bare -b main $remote 2>&1 | Out-Null
                 & git clone $remote $cloneA 2>&1 | Out-Null
                 & git -C $cloneA checkout -b main 2>&1 | Out-Null
                 & git -C $cloneA config user.name 'Test' 2>&1 | Out-Null
@@ -2645,7 +2645,7 @@ Write-Output "MOCK_RECURSIVE=$($Recursive.IsPresent)"
                 & git -C $cloneA commit -m 'base' 2>&1 | Out-Null
                 & git -C $cloneA push -u origin main 2>&1 | Out-Null
 
-                & git clone $remote $cloneB 2>&1 | Out-Null
+                & git clone -b main $remote $cloneB 2>&1 | Out-Null
                 & git -C $cloneB config user.name 'Test' 2>&1 | Out-Null
                 & git -C $cloneB config user.email 'test@example.com' 2>&1 | Out-Null
                 Write-Utf8NoBom (Join-Path $cloneB 'One.md') 'remote one'
@@ -2653,6 +2653,7 @@ Write-Output "MOCK_RECURSIVE=$($Recursive.IsPresent)"
                 & git -C $cloneB add -A 2>&1 | Out-Null
                 & git -C $cloneB commit -m 'remote edit' 2>&1 | Out-Null
                 & git -C $cloneB push origin main 2>&1 | Out-Null
+                Assert-True ($LASTEXITCODE -eq 0) 'cloneB push origin main failed.'
 
                 # 2 diverged local commits touching separate conflicting files
                 Write-Utf8NoBom (Join-Path $cloneA 'One.md') 'local one'
