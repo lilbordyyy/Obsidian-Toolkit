@@ -53,6 +53,7 @@ $setupScript         = $Ctx.SetupScript
 $commonModuleScript  = $Ctx.CommonModuleScript
 $cliScript           = $Ctx.CliScript
 $psExe               = $Ctx.PsExe
+$workerLocalAppData  = Join-Path $tempRoot ("localappdata-" + [guid]::NewGuid().ToString('N'))
 
 function Assert-True {
     param([bool]$Condition, [string]$Message = 'Expected condition to be true.')
@@ -158,7 +159,7 @@ function Invoke-PsScript {
     )
     $allArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ScriptPath) + $Arguments
     $argLine = ($allArgs | ForEach-Object { Format-ProcessArg $_ }) -join ' '
-    $processEnv = @{ LOCALAPPDATA = (Join-Path $tempRoot 'localappdata') }
+    $processEnv = @{ LOCALAPPDATA = $workerLocalAppData }
     foreach ($key in $EnvOverrides.Keys) { $processEnv[$key] = $EnvOverrides[$key] }
     return Invoke-ProcessCapture -FileName $psExe -Arguments $argLine -EnvOverrides $processEnv -StdinText $StdinText
 }
