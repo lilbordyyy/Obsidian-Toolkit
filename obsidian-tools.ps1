@@ -43,7 +43,7 @@ $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'lib\ObsidianTools.Common.psm1') -Force
 
 function Write-CliHelp {
-    Write-Output 'Obsidian Tools for Windows'
+    Write-Output 'Obsidian Toolkit'
     Write-Output 'Usage: obsidian-tools.ps1 <status|check|sync|convert|init|setup|config|install-shim|uninstall-shim|help> [options]'
     Write-Output 'Common options: -Vault <name-or-path> -ConfigPath <path>'
     Write-Output 'Configure defaults with: obsidian-tools.ps1 config set <key> <value>'

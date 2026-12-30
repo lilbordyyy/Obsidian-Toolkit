@@ -168,7 +168,7 @@ while ($true) {
     Write-Host ''
     Write-StatusHeader -Vaults $discoveredVaults -Tasks $installedTasks
     Write-Host ''
-    Write-Host '=== Obsidian Tools for Windows ==='
+    Write-Host '=== Obsidian Toolkit ==='
     Write-Host '1. Install MarkItDown Explorer right-click menu'
     Write-Host '2. Uninstall MarkItDown Explorer right-click menu'
     Write-Host '3. Install Hourly Obsidian GitHub Sync task'

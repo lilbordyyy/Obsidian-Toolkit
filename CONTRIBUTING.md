@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for helping improve Obsidian Tools for Windows. Keep pull requests focused on one change at a time.
+Thanks for helping improve Obsidian Toolkit. Keep pull requests focused on one change at a time.
 
 ## Rules
 
