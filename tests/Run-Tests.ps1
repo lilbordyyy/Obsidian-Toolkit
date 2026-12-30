@@ -2765,6 +2765,65 @@ Write-Output "MOCK_RECURSIVE=$($Recursive.IsPresent)"
         Assert-Contains $repairSrc 'StandardErrorEncoding = [System.Text.Encoding]::UTF8'
     }
 
+    Register-Test 'Repair-VaultHealth: preserves non-md embeds, dotted notes, paren link text, extensionless md links, YAML scalars, and junction-safe backups' {
+        $vault = Join-Path $tempRoot 'repair-edge-cases'
+        $backupDir = Join-Path $tempRoot 'repair-edge-backups'
+        Write-Utf8NoBom (Join-Path $vault 'Notes\Chart.md') 'Chart note.'
+        Write-Utf8NoBom (Join-Path $vault 'Notes\v1.md') 'Version 1 note.'
+        Write-Utf8NoBom (Join-Path $vault 'Archive\v1.2.md') 'Version 1.2 note.'
+        Write-Utf8NoBom (Join-Path $vault 'My Note.md') 'Spaced target.'
+        Write-Utf8NoBom (Join-Path $vault 'Topic.md') 'Topic.'
+        Write-Utf8NoBom (Join-Path $vault 'Other.md') 'Other.'
+        $homeBody = @(
+            '![[Old/Chart.png]]',
+            '[[Old/v1.2]]',
+            '[[Old/v1.2 | Release]]',
+            '[See (My Note.md)](My Note.md)',
+            '[NoExt](My Note)'
+        ) -join "`r`n"
+        Write-Utf8NoBom (Join-Path $vault 'Home.md') ($homeBody + "`r`n")
+        $metaBody = @(
+            '---',
+            'items: [see [[Other]], [[Topic]]]',
+            '---',
+            'Body.'
+        ) -join "`r`n"
+        Write-Utf8NoBom (Join-Path $vault 'Meta.md') ($metaBody + "`r`n")
+
+        $cyclePath = Join-Path $vault 'loop'
+        $cmdExe = Join-Path $env:SystemRoot 'System32\cmd.exe'
+        $mkRes = Invoke-ProcessCapture -FileName $cmdExe -Arguments "/d /c mklink /J `"$cyclePath`" `"$vault`""
+        Assert-True ($mkRes.ExitCode -eq 0) "Failed to create junction: $($mkRes.Output)"
+
+        try {
+            $apply = Invoke-PsScript -ScriptPath $repairScript -Arguments @('-VaultPath', $vault, '-Apply', '-BackupDir', $backupDir, '-OutputFormat', 'Json')
+            Assert-True ($apply.ExitCode -eq 0) "Repair apply failed: $($apply.Output)"
+            $applied = $apply.Output | ConvertFrom-Json -ErrorAction Stop
+            Assert-True $applied.applied 'Expected applied changes.'
+            Assert-True (Test-Path -LiteralPath $applied.backupArchive -PathType Leaf) 'Backup ZIP missing.'
+            Assert-True ((Get-Item -LiteralPath $applied.backupArchive).Length -gt 0) 'Backup ZIP empty.'
+
+            $homeAfter = Get-Content -LiteralPath (Join-Path $vault 'Home.md') -Raw -Encoding UTF8
+            Assert-Contains $homeAfter '![[Old/Chart.png]]' 'Broken image embed was corrupted.'
+            Assert-True ($homeAfter.IndexOf('![[Notes/Chart]]', [System.StringComparison]::Ordinal) -lt 0) 'Image embed was wrongly rewritten to Notes/Chart.'
+            Assert-Contains $homeAfter '[[Archive/v1.2]]' 'Dotted note link was not resolved to Archive/v1.2.'
+            Assert-True ($homeAfter.IndexOf('[[Notes/v1]]', [System.StringComparison]::Ordinal) -lt 0) 'Dotted note link was wrongly rewritten to Notes/v1.'
+            Assert-Contains $homeAfter '[[Archive/v1.2| Release]]' 'Padded alias wikilink was not resolved.'
+            Assert-Contains $homeAfter '[See (My Note.md)](My%20Note.md)' 'Markdown link with parentheses in display text was mishandled.'
+            Assert-Contains $homeAfter '[NoExt](My%20Note)' 'Extensionless Markdown note link with spaces was not repaired.'
+
+            $metaAfter = Get-Content -LiteralPath (Join-Path $vault 'Meta.md') -Raw -Encoding UTF8
+            Assert-Contains $metaAfter 'items: [see [[Other]], "[[Topic]]"]' 'Plain YAML scalar with wikilink was corrupted.'
+        } finally {
+            if (Test-Path -LiteralPath $cyclePath) {
+                [void](Invoke-ProcessCapture -FileName $cmdExe -Arguments "/d /c rmdir `"$cyclePath`"")
+            }
+        }
+
+        $repairSrc = Get-Content -LiteralPath $repairScript -Raw -Encoding UTF8
+        Assert-Contains $repairSrc 'LinkType' 'Repair-VaultHealth must check LinkType instead of blindly skipping all ReparsePoint files/folders.'
+    }
+
     Register-Test 'Setup audit: Option 5 overwrite prompt handles existing Vault Health Report.md' {
         $appData = Join-Path $tempRoot 'audit-setup-opt5-appdata'
         $vault = Join-Path $tempRoot 'audit-setup-opt5-vault'

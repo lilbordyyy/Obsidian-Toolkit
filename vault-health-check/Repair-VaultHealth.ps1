@@ -134,6 +134,16 @@ function Join-PreservedLines {
     return $builder.ToString()
 }
 
+function Test-IsSymlinkOrJunction {
+    param([System.IO.FileSystemInfo]$Entry)
+    if (($Entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) {
+        return $false
+    }
+    $linkItem = Get-Item -LiteralPath $Entry.FullName -Force -ErrorAction SilentlyContinue
+    if ($null -eq $linkItem) { return $true }
+    return ($linkItem.LinkType -eq 'SymbolicLink' -or $linkItem.LinkType -eq 'Junction')
+}
+
 function Repair-WikilinkValue {
     param([string]$Line)
     $valueStart = -1
@@ -156,6 +166,7 @@ function Repair-WikilinkValue {
     $builder = New-Object System.Text.StringBuilder
     $single = $false
     $double = $false
+    $expectTokenStart = $true
     $i = 0
     while ($i -lt $Line.Length) {
         $ch = $Line[$i]
@@ -189,24 +200,66 @@ function Repair-WikilinkValue {
             $i++
             continue
         }
-        if ($ch -eq '"') { $double = $true; [void]$builder.Append($ch); $i++; continue }
-        if ($ch -eq "'") { $single = $true; [void]$builder.Append($ch); $i++; continue }
-        if ($i -ge $valueStart -and $ch -eq '[' -and ($i + 1) -lt $Line.Length -and $Line[$i + 1] -eq '[') {
+        if ($ch -eq '"') {
+            $double = $true
+            if ($i -ge $valueStart) { $expectTokenStart = $false }
+            [void]$builder.Append($ch)
+            $i++
+            continue
+        }
+        if ($ch -eq "'") {
+            $single = $true
+            if ($i -ge $valueStart) { $expectTokenStart = $false }
+            [void]$builder.Append($ch)
+            $i++
+            continue
+        }
+        if ($i -lt $valueStart) {
+            [void]$builder.Append($ch)
+            $i++
+            continue
+        }
+        if ($ch -eq ' ' -or $ch -eq "`t") {
+            [void]$builder.Append($ch)
+            $i++
+            continue
+        }
+        if ($expectTokenStart -and $ch -eq '[' -and ($i + 1) -lt $Line.Length -and $Line[$i + 1] -eq '[') {
             if (($i + 2) -lt $Line.Length -and $Line[$i + 2] -eq '[') {
                 [void]$builder.Append($ch)
                 $i++
                 continue
             }
-            $end = $Line.IndexOf(']]', $i + 2, [System.StringComparison]::Ordinal)
-            if ($end -gt ($i + 2)) {
-                $rawWiki = $Line.Substring($i, $end + 2 - $i)
+            $j = $i + 2
+            $innerLen = 0
+            $foundEnd = -1
+            while ($j -lt $Line.Length) {
+                $c2 = $Line[$j]
+                if ($c2 -eq ']') {
+                    if ($innerLen -gt 0 -and ($j + 1) -lt $Line.Length -and $Line[$j + 1] -eq ']') {
+                        $foundEnd = $j
+                    }
+                    break
+                }
+                if ($c2 -eq '[') { break }
+                $innerLen++
+                $j++
+            }
+            if ($foundEnd -gt ($i + 2)) {
+                $rawWiki = $Line.Substring($i, $foundEnd + 2 - $i)
                 $escapedWiki = $rawWiki.Replace('\', '\\').Replace('"', '\"')
                 [void]$builder.Append('"')
                 [void]$builder.Append($escapedWiki)
                 [void]$builder.Append('"')
-                $i = $end + 2
+                $expectTokenStart = $false
+                $i = $foundEnd + 2
                 continue
             }
+        }
+        if ($ch -eq ',' -or $ch -eq '{' -or $ch -eq ':' -or ($ch -eq '[' -and $expectTokenStart)) {
+            $expectTokenStart = $true
+        } else {
+            $expectTokenStart = $false
         }
         [void]$builder.Append($ch)
         $i++
@@ -254,14 +307,22 @@ function Split-Wikilink {
         $heading = $target.Substring($hash)
         $target = $target.Substring(0, $hash)
     }
-    return [PSCustomObject]@{ Target = $target; Heading = $heading; Tail = $tail }
+    return [PSCustomObject]@{ Target = $target.Trim(); Heading = $heading; Tail = $tail }
 }
 
 function Get-UniqueNotePath {
     param([string]$Name)
-    $base = [System.IO.Path]::GetFileNameWithoutExtension($Name)
+    $normalized = $Name.Trim().Replace('\', '/')
+    $lastSlash = $normalized.LastIndexOf('/')
+    $leaf = if ($lastSlash -ge 0) { $normalized.Substring($lastSlash + 1) } else { $normalized }
+    if ([string]::IsNullOrWhiteSpace($leaf)) { return $null }
+    $lookup = if ($leaf.EndsWith('.md', [System.StringComparison]::OrdinalIgnoreCase)) {
+        $leaf.Substring(0, $leaf.Length - 3)
+    } else {
+        $leaf
+    }
     $matched = $null
-    if ($notesByBaseName.TryGetValue($base, [ref]$matched) -and $matched.Count -eq 1) {
+    if ($notesByBaseName.TryGetValue($lookup, [ref]$matched) -and $matched.Count -eq 1) {
         return $matched[0]
     }
     return $null
@@ -282,37 +343,49 @@ if ($FixLinks) {
     while ($fileStack.Count -gt 0) {
         $directory = $fileStack.Pop()
         $curDepth = $depthStack.Pop()
-        foreach ($file in $directory.EnumerateFiles()) {
-            if (($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
-            $rel = Get-RelativePath $file.FullName
-            [void]$allRelPaths.Add($rel)
-            [void]$allFileNames.Add($file.Name)
-            $slashIdx = $rel.IndexOf('/')
-            while ($slashIdx -ge 0) {
-                [void]$allRelSuffixes.Add($rel.Substring($slashIdx + 1))
-                $slashIdx = $rel.IndexOf('/', $slashIdx + 1)
-            }
-            if ($file.Extension -ieq '.md') {
-                $notes.Add([PSCustomObject]@{
-                    FullPath = $file.FullName
-                    Relative = $rel
-                    BaseName = $file.BaseName
-                })
-                $baseList = $null
-                if (-not $notesByBaseName.TryGetValue($file.BaseName, [ref]$baseList)) {
-                    $baseList = New-Object 'System.Collections.Generic.List[string]'
-                    $notesByBaseName[$file.BaseName] = $baseList
+        try {
+            foreach ($file in $directory.EnumerateFiles()) {
+                if (Test-IsSymlinkOrJunction -Entry $file) { continue }
+                $rel = Get-RelativePath $file.FullName
+                [void]$allRelPaths.Add($rel)
+                [void]$allFileNames.Add($file.Name)
+                $slashIdx = $rel.IndexOf('/')
+                while ($slashIdx -ge 0) {
+                    [void]$allRelSuffixes.Add($rel.Substring($slashIdx + 1))
+                    $slashIdx = $rel.IndexOf('/', $slashIdx + 1)
                 }
-                $baseList.Add($rel)
+                if ($file.Extension -ieq '.md') {
+                    $relNoExt = $rel.Substring(0, $rel.Length - 3)
+                    [void]$allRelPaths.Add($relNoExt)
+                    [void]$allFileNames.Add($file.BaseName)
+                    $noExtSlash = $relNoExt.IndexOf('/')
+                    while ($noExtSlash -ge 0) {
+                        [void]$allRelSuffixes.Add($relNoExt.Substring($noExtSlash + 1))
+                        $noExtSlash = $relNoExt.IndexOf('/', $noExtSlash + 1)
+                    }
+                    $notes.Add([PSCustomObject]@{
+                        FullPath = $file.FullName
+                        Relative = $rel
+                        BaseName = $file.BaseName
+                    })
+                    $baseList = $null
+                    if (-not $notesByBaseName.TryGetValue($file.BaseName, [ref]$baseList)) {
+                        $baseList = New-Object 'System.Collections.Generic.List[string]'
+                        $notesByBaseName[$file.BaseName] = $baseList
+                    }
+                    $baseList.Add($rel)
+                }
             }
-        }
+        } catch {}
         if ($curDepth -ge 64) { continue }
-        foreach ($child in $directory.EnumerateDirectories()) {
-            if ($child.Name -ieq '.git' -or $child.Name -ieq '.trash' -or $child.Name -ieq '.obsidian') { continue }
-            if (($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
-            $fileStack.Push($child)
-            $depthStack.Push($curDepth + 1)
-        }
+        try {
+            foreach ($child in $directory.EnumerateDirectories()) {
+                if ($child.Name -ieq '.git' -or $child.Name -ieq '.trash' -or $child.Name -ieq '.obsidian') { continue }
+                if (Test-IsSymlinkOrJunction -Entry $child) { continue }
+                $fileStack.Push($child)
+                $depthStack.Push($curDepth + 1)
+            }
+        } catch {}
     }
 }
 
@@ -477,13 +550,21 @@ if ($FixLinks) {
                 }
                 $targetExists = $false
                 foreach ($targetCandidate in $targetCandidates) {
-                    if (Test-Path -LiteralPath $targetCandidate -PathType Leaf) {
-                        $targetFull = [System.IO.Path]::GetFullPath($targetCandidate)
-                        if ($targetFull.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-                            $targetExists = $true
-                            break
+                    $candidatePaths = if ($targetCandidate.EndsWith('.md', [System.StringComparison]::OrdinalIgnoreCase)) {
+                        @($targetCandidate)
+                    } else {
+                        @($targetCandidate, ($targetCandidate + '.md'))
+                    }
+                    foreach ($candidatePath in $candidatePaths) {
+                        if (Test-Path -LiteralPath $candidatePath -PathType Leaf) {
+                            $targetFull = [System.IO.Path]::GetFullPath($candidatePath)
+                            if ($targetFull.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                                $targetExists = $true
+                                break
+                            }
                         }
                     }
+                    if ($targetExists) { break }
                 }
                 if (-not $targetExists -and -not $decoded.StartsWith('/', [System.StringComparison]::Ordinal) -and -not $decoded.StartsWith('./', [System.StringComparison]::Ordinal) -and -not $decoded.StartsWith('../', [System.StringComparison]::Ordinal)) {
                     if ($allRelPaths.Contains($decoded) -or $allFileNames.Contains($decoded) -or $allRelSuffixes.Contains($decoded)) {
@@ -492,9 +573,12 @@ if ($FixLinks) {
                 }
                 if (-not $targetExists) { continue }
                 $escapedDestination = $destination.Replace(' ', '%20')
-                $destOffset = $match.Value.IndexOf($destination, $match.Value.IndexOf('(') + 1, [System.StringComparison]::Ordinal)
+                $origMatch = $original.Substring($match.Index, $match.Length)
+                $openParen = $origMatch.IndexOf('](', [System.StringComparison]::Ordinal)
+                if ($openParen -lt 0) { continue }
+                $destOffset = $origMatch.IndexOf($destination, $openParen + 2, [System.StringComparison]::Ordinal)
                 if ($destOffset -lt 0) { continue }
-                $whole = $match.Value.Substring(0, $destOffset) + $escapedDestination + $match.Value.Substring($destOffset + $destination.Length)
+                $whole = $origMatch.Substring(0, $destOffset) + $escapedDestination + $origMatch.Substring($destOffset + $destination.Length)
                 $replacements.Add([PSCustomObject]@{ Index = $match.Index; Length = $match.Length; Value = $whole })
             }
         }
@@ -595,24 +679,33 @@ if ($Apply -and $plannedCount -gt 0) {
         $archive = [System.IO.Compression.ZipFile]::Open($backupArchive, [System.IO.Compression.ZipArchiveMode]::Create)
         try {
             $zipStack = New-Object 'System.Collections.Generic.Stack[System.IO.DirectoryInfo]'
+            $zipDepthStack = New-Object 'System.Collections.Generic.Stack[int]'
             $zipStack.Push((New-Object System.IO.DirectoryInfo $vaultRoot))
+            $zipDepthStack.Push(0)
             while ($zipStack.Count -gt 0) {
                 $current = $zipStack.Pop()
-                foreach ($file in $current.EnumerateFiles()) {
-                    if (($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
-                    $entryName = $file.FullName.Substring($rootPrefix.Length).Replace('\', '/')
-                    [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-                        $archive,
-                        $file.FullName,
-                        $entryName,
-                        [System.IO.Compression.CompressionLevel]::Optimal
-                    )
-                }
-                foreach ($child in $current.EnumerateDirectories()) {
-                    if ($child.Name -ieq '.git') { continue }
-                    if (($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
-                    $zipStack.Push($child)
-                }
+                $zipDepth = $zipDepthStack.Pop()
+                try {
+                    foreach ($file in $current.EnumerateFiles()) {
+                        if (Test-IsSymlinkOrJunction -Entry $file) { continue }
+                        $entryName = $file.FullName.Substring($rootPrefix.Length).Replace('\', '/')
+                        [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                            $archive,
+                            $file.FullName,
+                            $entryName,
+                            [System.IO.Compression.CompressionLevel]::Optimal
+                        )
+                    }
+                } catch {}
+                if ($zipDepth -ge 64) { continue }
+                try {
+                    foreach ($child in $current.EnumerateDirectories()) {
+                        if ($child.Name -ieq '.git') { continue }
+                        if (Test-IsSymlinkOrJunction -Entry $child) { continue }
+                        $zipStack.Push($child)
+                        $zipDepthStack.Push($zipDepth + 1)
+                    }
+                } catch {}
             }
         } finally {
             if ($null -ne $archive) { $archive.Dispose() }
