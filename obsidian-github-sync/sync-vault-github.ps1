@@ -321,24 +321,7 @@ function Start-GitCatFileProcess {
     $startInfo.RedirectStandardInput = $true
     $startInfo.RedirectStandardOutput = $true
     $startInfo.RedirectStandardError = $true
-    # .NET Framework constructs Process.StandardInput using Console.InputEncoding;
-    # under CP65001/UTF-8 BOM consoles that prepends EF BB BF before the first OID.
-    $oldInputEncoding = $null
-    try {
-        try {
-            $oldInputEncoding = [Console]::InputEncoding
-            [Console]::InputEncoding = [System.Text.Encoding]::ASCII
-        } catch {
-            $oldInputEncoding = $null
-        }
-        $proc = [System.Diagnostics.Process]::Start($startInfo)
-        [void]$proc.StandardInput
-        return $proc
-    } finally {
-        if ($null -ne $oldInputEncoding) {
-            try { [Console]::InputEncoding = $oldInputEncoding } catch {}
-        }
-    }
+    return (Start-ProcessWithBomFreeStdin -StartInfo $startInfo)
 }
 
 function Test-SyncIgnoreCompiled {
@@ -391,173 +374,191 @@ function Assert-StagedSafety {
     }
     if ($candidates.Count -eq 0) { return }
 
-    # 1. Batch-check all staged blob sizes in a single git cat-file --batch-check process
-    $textCandidates = New-Object 'System.Collections.Generic.List[object]'
-    $checkProc = $null
+    $safetyComplete = $false
+    $alreadyUnstaged = $false
     try {
-        $checkProc = Start-GitCatFileProcess -GitExe $GitExe -Vault $script:StatusVault -BatchArg '--batch-check'
-        $checkErrTask = $checkProc.StandardError.ReadToEndAsync()
-        $checkInStream = $checkProc.StandardInput.BaseStream
-        $checkOut = $checkProc.StandardOutput
-        foreach ($item in $candidates) {
-            $oidBytes = [System.Text.Encoding]::ASCII.GetBytes($item.ObjectId + "`n")
-            $checkInStream.Write($oidBytes, 0, $oidBytes.Length)
-            $checkInStream.Flush()
-            $header = $checkOut.ReadLine()
-            if ($null -eq $header) {
-                $checkInStream.Close()
-                if (-not $checkProc.WaitForExit(3000)) { try { $checkProc.Kill() } catch {} }
-                $errDetail = ''
-                try { $errDetail = $checkErrTask.Result.Trim() } catch {}
-                $checkProc.Dispose()
-                $checkProc = $null
-                Unstage-All -GitExe $GitExe -HasHead $HasHead
-                $detail = "Safety gate failed to inspect staged object '$($item.RelativePath)' ($errDetail)."
-                Write-SyncLog "ERROR: $detail"
-                Complete-Sync -Outcome Failed -ErrorText $detail -ErrorReason 'Safety gate: batch-check failed' -NotificationMessage "Sync failed inspecting staged file $($item.RelativePath)."
-                throw $detail
-            }
-            $parts = $header.Split(' ')
-            if ($parts.Length -lt 3 -or $parts[1] -ne 'blob') {
-                $checkInStream.Close()
-                if (-not $checkProc.WaitForExit(3000)) { try { $checkProc.Kill() } catch {} }
-                $checkProc.Dispose()
-                $checkProc = $null
-                Unstage-All -GitExe $GitExe -HasHead $HasHead
-                $detail = "Safety gate failed closed for staged object '$($item.RelativePath)' (unexpected header: '$header')."
-                Write-SyncLog "ERROR: $detail"
-                Complete-Sync -Outcome Failed -ErrorText $detail -ErrorReason 'Safety gate: invalid blob response' -NotificationMessage "Sync failed validating staged file $($item.RelativePath)."
-                throw $detail
-            }
-            $fileSize = [int64]$parts[2]
-            $item.Size = $fileSize
-            $sizeMB = $fileSize / 1MB
-            if ($sizeMB -gt $MaxFileMB) {
-                $checkInStream.Close()
-                if (-not $checkProc.WaitForExit(3000)) { try { $checkProc.Kill() } catch {} }
-                $checkProc.Dispose()
-                $checkProc = $null
-                Unstage-All -GitExe $GitExe -HasHead $HasHead
-                $rule = 'MaxFileMB'
-                $detail = "Safety gate blocked '$($item.RelativePath)' (rule $rule, $([math]::Round($sizeMB, 2)) MB)."
-                Write-SyncLog "BLOCKED: $detail"
-                Complete-Sync -Outcome Blocked -ErrorText $detail -ErrorReason "Safety gate: $rule" -NotificationMessage "Sync blocked by $rule for $($item.RelativePath)."
-                throw $detail
-            }
-            if ($fileSize -le 5MB) {
-                $textCandidates.Add($item)
-            }
-        }
-        $checkInStream.Close()
-        $checkProc.WaitForExit()
-        if ($checkProc.ExitCode -ne 0) {
-            throw "Could not inspect staged file sizes: $($checkErrTask.Result.Trim())"
-        }
-    } finally {
-        if ($null -ne $checkProc) {
-            try { $checkProc.StandardInput.BaseStream.Close() } catch {}
-            try {
-                if (-not $checkProc.HasExited) {
-                    if (-not $checkProc.WaitForExit(1000)) {
-                        try { $checkProc.Kill() } catch {}
-                        [void]$checkProc.WaitForExit(2000)
-                    }
+        # 1. Batch-check all staged blob sizes in a single git cat-file --batch-check process
+        $textCandidates = New-Object 'System.Collections.Generic.List[object]'
+        $checkProc = $null
+        try {
+            $checkProc = Start-GitCatFileProcess -GitExe $GitExe -Vault $script:StatusVault -BatchArg '--batch-check'
+            $checkErrTask = $checkProc.StandardError.ReadToEndAsync()
+            $checkInStream = $checkProc.StandardInput.BaseStream
+            $checkOut = $checkProc.StandardOutput
+            foreach ($item in $candidates) {
+                $oidBytes = [System.Text.Encoding]::ASCII.GetBytes($item.ObjectId + "`n")
+                $checkInStream.Write($oidBytes, 0, $oidBytes.Length)
+                $checkInStream.Flush()
+                $header = $checkOut.ReadLine()
+                if ($null -eq $header) {
+                    $checkInStream.Close()
+                    if (-not $checkProc.WaitForExit(3000)) { try { $checkProc.Kill() } catch {} }
+                    $errDetail = ''
+                    try { $errDetail = $checkErrTask.Result.Trim() } catch {}
+                    $checkProc.Dispose()
+                    $checkProc = $null
+                    Unstage-All -GitExe $GitExe -HasHead $HasHead
+                    $alreadyUnstaged = $true
+                    $detail = "Safety gate failed to inspect staged object '$($item.RelativePath)' ($errDetail)."
+                    Write-SyncLog "ERROR: $detail"
+                    Complete-Sync -Outcome Failed -ErrorText $detail -ErrorReason 'Safety gate: batch-check failed' -NotificationMessage "Sync failed inspecting staged file $($item.RelativePath)."
+                    throw $detail
                 }
-            } catch {}
-            $checkProc.Dispose()
+                $parts = $header.Split(' ')
+                if ($parts.Length -lt 3 -or $parts[1] -ne 'blob') {
+                    $checkInStream.Close()
+                    if (-not $checkProc.WaitForExit(3000)) { try { $checkProc.Kill() } catch {} }
+                    $checkProc.Dispose()
+                    $checkProc = $null
+                    Unstage-All -GitExe $GitExe -HasHead $HasHead
+                    $alreadyUnstaged = $true
+                    $detail = "Safety gate failed closed for staged object '$($item.RelativePath)' (unexpected header: '$header')."
+                    Write-SyncLog "ERROR: $detail"
+                    Complete-Sync -Outcome Failed -ErrorText $detail -ErrorReason 'Safety gate: invalid blob response' -NotificationMessage "Sync failed validating staged file $($item.RelativePath)."
+                    throw $detail
+                }
+                $fileSize = [int64]$parts[2]
+                $item.Size = $fileSize
+                $sizeMB = $fileSize / 1MB
+                if ($sizeMB -gt $MaxFileMB) {
+                    $checkInStream.Close()
+                    if (-not $checkProc.WaitForExit(3000)) { try { $checkProc.Kill() } catch {} }
+                    $checkProc.Dispose()
+                    $checkProc = $null
+                    Unstage-All -GitExe $GitExe -HasHead $HasHead
+                    $alreadyUnstaged = $true
+                    $rule = 'MaxFileMB'
+                    $detail = "Safety gate blocked '$($item.RelativePath)' (rule $rule, $([math]::Round($sizeMB, 2)) MB)."
+                    Write-SyncLog "BLOCKED: $detail"
+                    Complete-Sync -Outcome Blocked -ErrorText $detail -ErrorReason "Safety gate: $rule" -NotificationMessage "Sync blocked by $rule for $($item.RelativePath)."
+                    throw $detail
+                }
+                if ($fileSize -le 5MB) {
+                    $textCandidates.Add($item)
+                }
+            }
+            $checkInStream.Close()
+            $checkProc.WaitForExit()
+            if ($checkProc.ExitCode -ne 0) {
+                throw "Could not inspect staged file sizes: $($checkErrTask.Result.Trim())"
+            }
+        } finally {
+            if ($null -ne $checkProc) {
+                try { $checkProc.StandardInput.BaseStream.Close() } catch {}
+                try {
+                    if (-not $checkProc.HasExited) {
+                        if (-not $checkProc.WaitForExit(1000)) {
+                            try { $checkProc.Kill() } catch {}
+                            [void]$checkProc.WaitForExit(2000)
+                        }
+                    }
+                } catch {}
+                $checkProc.Dispose()
+            }
         }
-    }
 
-    if ($textCandidates.Count -eq 0) { return }
+        if ($textCandidates.Count -eq 0) {
+            $safetyComplete = $true
+            return
+        }
 
-    # 2. Precompile secret rules once and stream all <=5MB blobs via a single git cat-file --batch process
-    $rxOpts = [System.Text.RegularExpressions.RegexOptions]::Compiled
-    $secretRules = @(
-        [PSCustomObject]@{ Name = 'PEM private key header'; Regex = (New-Object System.Text.RegularExpressions.Regex (('-----BE' + 'GIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----'), $rxOpts)) },
-        [PSCustomObject]@{ Name = 'GitHub token prefix'; Regex = (New-Object System.Text.RegularExpressions.Regex (('(?<![A-Za-z0-9_])(?:gh' + 'p_|gh' + 'o_|gh' + 's_)[A-Za-z0-9]{20,}\b|(?<![A-Za-z0-9_])github' + '_pat_[A-Za-z0-9_]{20,}\b'), $rxOpts)) },
-        [PSCustomObject]@{ Name = 'AWS access key'; Regex = (New-Object System.Text.RegularExpressions.Regex (('(?<![A-Za-z0-9])AK' + 'IA[A-Z0-9]{16}\b'), $rxOpts)) },
-        [PSCustomObject]@{ Name = 'sk API key'; Regex = (New-Object System.Text.RegularExpressions.Regex (('(?<![A-Za-z0-9_-])s' + 'k-(?:proj-|live-|test-|ant-)?[A-Za-z0-9_-]{20,}\b'), $rxOpts)) }
-    )
+        # 2. Precompile secret rules once and stream all <=5MB blobs via a single git cat-file --batch process
+        $rxOpts = [System.Text.RegularExpressions.RegexOptions]::Compiled
+        $secretRules = @(
+            [PSCustomObject]@{ Name = 'PEM private key header'; Regex = (New-Object System.Text.RegularExpressions.Regex (('-----BE' + 'GIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----'), $rxOpts)) },
+            [PSCustomObject]@{ Name = 'GitHub token prefix'; Regex = (New-Object System.Text.RegularExpressions.Regex (('(?<![A-Za-z0-9_])(?:gh' + 'p_|gh' + 'o_|gh' + 's_)[A-Za-z0-9]{20,}\b|(?<![A-Za-z0-9_])github' + '_pat_[A-Za-z0-9_]{20,}\b'), $rxOpts)) },
+            [PSCustomObject]@{ Name = 'AWS access key'; Regex = (New-Object System.Text.RegularExpressions.Regex (('(?<![A-Za-z0-9])AK' + 'IA[A-Z0-9]{16}\b'), $rxOpts)) },
+            [PSCustomObject]@{ Name = 'sk API key'; Regex = (New-Object System.Text.RegularExpressions.Regex (('(?<![A-Za-z0-9_-])s' + 'k-(?:proj-|live-|test-|ant-)?[A-Za-z0-9_-]{20,}\b'), $rxOpts)) }
+        )
 
-    $batchProc = $null
-    try {
-        $batchProc = Start-GitCatFileProcess -GitExe $GitExe -Vault $script:StatusVault -BatchArg '--batch'
-        $batchErrTask = $batchProc.StandardError.ReadToEndAsync()
-        $batchInStream = $batchProc.StandardInput.BaseStream
-        $batchStream = $batchProc.StandardOutput.BaseStream
-        foreach ($item in $textCandidates) {
-            $oidBytes = [System.Text.Encoding]::ASCII.GetBytes($item.ObjectId + "`n")
-            $batchInStream.Write($oidBytes, 0, $oidBytes.Length)
-            $batchInStream.Flush()
-            $header = Read-AsciiLineFromStream -Stream $batchStream
-            if ($null -eq $header) {
-                $batchInStream.Close()
-                if (-not $batchProc.WaitForExit(3000)) { try { $batchProc.Kill() } catch {} }
-                $errDetail = ''
-                try { $errDetail = $batchErrTask.Result.Trim() } catch {}
-                $batchProc.Dispose()
-                $batchProc = $null
-                Unstage-All -GitExe $GitExe -HasHead $HasHead
-                $detail = "Safety gate failed to read staged object '$($item.RelativePath)' ($errDetail)."
-                Write-SyncLog "ERROR: $detail"
-                Complete-Sync -Outcome Failed -ErrorText $detail -ErrorReason 'Safety gate: batch read failed' -NotificationMessage "Sync failed reading staged file $($item.RelativePath)."
-                throw $detail
-            }
-            $parts = $header.Split(' ')
-            if ($parts.Length -lt 3 -or $parts[1] -ne 'blob') {
-                $batchInStream.Close()
-                if (-not $batchProc.WaitForExit(3000)) { try { $batchProc.Kill() } catch {} }
-                $batchProc.Dispose()
-                $batchProc = $null
-                Unstage-All -GitExe $GitExe -HasHead $HasHead
-                $detail = "Safety gate failed closed for staged object '$($item.RelativePath)' (unexpected header: '$header')."
-                Write-SyncLog "ERROR: $detail"
-                Complete-Sync -Outcome Failed -ErrorText $detail -ErrorReason 'Safety gate: invalid blob response' -NotificationMessage "Sync failed validating staged file $($item.RelativePath)."
-                throw $detail
-            }
-            $blobSize = [int]$parts[2]
-            $bytes = Read-ExactBytesFromStream -Stream $batchStream -Count $blobSize
-            # Consume trailing LF emitted by git cat-file --batch
-            [void]$batchStream.ReadByte()
-
-            $nulLimit = [Math]::Min(8192, $bytes.Length)
-            $isBinary = $false
-            for ($byteIndex = 0; $byteIndex -lt $nulLimit; $byteIndex++) {
-                if ($bytes[$byteIndex] -eq 0) { $isBinary = $true; break }
-            }
-            if ($isBinary) { continue }
-            $text = [System.Text.Encoding]::UTF8.GetString($bytes)
-            foreach ($rule in $secretRules) {
-                if ($rule.Regex.IsMatch($text)) {
+        $batchProc = $null
+        try {
+            $batchProc = Start-GitCatFileProcess -GitExe $GitExe -Vault $script:StatusVault -BatchArg '--batch'
+            $batchErrTask = $batchProc.StandardError.ReadToEndAsync()
+            $batchInStream = $batchProc.StandardInput.BaseStream
+            $batchStream = $batchProc.StandardOutput.BaseStream
+            foreach ($item in $textCandidates) {
+                $oidBytes = [System.Text.Encoding]::ASCII.GetBytes($item.ObjectId + "`n")
+                $batchInStream.Write($oidBytes, 0, $oidBytes.Length)
+                $batchInStream.Flush()
+                $header = Read-AsciiLineFromStream -Stream $batchStream
+                if ($null -eq $header) {
+                    $batchInStream.Close()
+                    if (-not $batchProc.WaitForExit(3000)) { try { $batchProc.Kill() } catch {} }
+                    $errDetail = ''
+                    try { $errDetail = $batchErrTask.Result.Trim() } catch {}
+                    $batchProc.Dispose()
+                    $batchProc = $null
+                    Unstage-All -GitExe $GitExe -HasHead $HasHead
+                    $alreadyUnstaged = $true
+                    $detail = "Safety gate failed to read staged object '$($item.RelativePath)' ($errDetail)."
+                    Write-SyncLog "ERROR: $detail"
+                    Complete-Sync -Outcome Failed -ErrorText $detail -ErrorReason 'Safety gate: batch read failed' -NotificationMessage "Sync failed reading staged file $($item.RelativePath)."
+                    throw $detail
+                }
+                $parts = $header.Split(' ')
+                if ($parts.Length -lt 3 -or $parts[1] -ne 'blob') {
                     $batchInStream.Close()
                     if (-not $batchProc.WaitForExit(3000)) { try { $batchProc.Kill() } catch {} }
                     $batchProc.Dispose()
                     $batchProc = $null
                     Unstage-All -GitExe $GitExe -HasHead $HasHead
-                    $detail = "Safety gate blocked '$($item.RelativePath)' (rule $($rule.Name))."
-                    Write-SyncLog "BLOCKED: $detail"
-                    Complete-Sync -Outcome Blocked -ErrorText $detail -ErrorReason "Safety gate: $($rule.Name)" -NotificationMessage "Sync blocked by $($rule.Name) in $($item.RelativePath)."
+                    $alreadyUnstaged = $true
+                    $detail = "Safety gate failed closed for staged object '$($item.RelativePath)' (unexpected header: '$header')."
+                    Write-SyncLog "ERROR: $detail"
+                    Complete-Sync -Outcome Failed -ErrorText $detail -ErrorReason 'Safety gate: invalid blob response' -NotificationMessage "Sync failed validating staged file $($item.RelativePath)."
                     throw $detail
                 }
-            }
-        }
-        $batchInStream.Close()
-        $batchProc.WaitForExit()
-        if ($batchProc.ExitCode -ne 0) {
-            throw "Could not read staged Git objects: $($batchErrTask.Result.Trim())"
-        }
-    } finally {
-        if ($null -ne $batchProc) {
-            try { $batchProc.StandardInput.BaseStream.Close() } catch {}
-            try {
-                if (-not $batchProc.HasExited) {
-                    if (-not $batchProc.WaitForExit(1000)) {
-                        try { $batchProc.Kill() } catch {}
-                        [void]$batchProc.WaitForExit(2000)
+                $blobSize = [int]$parts[2]
+                $bytes = Read-ExactBytesFromStream -Stream $batchStream -Count $blobSize
+                # Consume trailing LF emitted by git cat-file --batch
+                [void]$batchStream.ReadByte()
+
+                $nulLimit = [Math]::Min(8192, $bytes.Length)
+                $isBinary = $false
+                for ($byteIndex = 0; $byteIndex -lt $nulLimit; $byteIndex++) {
+                    if ($bytes[$byteIndex] -eq 0) { $isBinary = $true; break }
+                }
+                if ($isBinary) { continue }
+                $text = [System.Text.Encoding]::UTF8.GetString($bytes)
+                foreach ($rule in $secretRules) {
+                    if ($rule.Regex.IsMatch($text)) {
+                        $batchInStream.Close()
+                        if (-not $batchProc.WaitForExit(3000)) { try { $batchProc.Kill() } catch {} }
+                        $batchProc.Dispose()
+                        $batchProc = $null
+                        Unstage-All -GitExe $GitExe -HasHead $HasHead
+                        $alreadyUnstaged = $true
+                        $detail = "Safety gate blocked '$($item.RelativePath)' (rule $($rule.Name))."
+                        Write-SyncLog "BLOCKED: $detail"
+                        Complete-Sync -Outcome Blocked -ErrorText $detail -ErrorReason "Safety gate: $($rule.Name)" -NotificationMessage "Sync blocked by $($rule.Name) in $($item.RelativePath)."
+                        throw $detail
                     }
                 }
-            } catch {}
-            $batchProc.Dispose()
+            }
+            $batchInStream.Close()
+            $batchProc.WaitForExit()
+            if ($batchProc.ExitCode -ne 0) {
+                throw "Could not read staged Git objects: $($batchErrTask.Result.Trim())"
+            }
+        } finally {
+            if ($null -ne $batchProc) {
+                try { $batchProc.StandardInput.BaseStream.Close() } catch {}
+                try {
+                    if (-not $batchProc.HasExited) {
+                        if (-not $batchProc.WaitForExit(1000)) {
+                            try { $batchProc.Kill() } catch {}
+                            [void]$batchProc.WaitForExit(2000)
+                        }
+                    }
+                } catch {}
+                $batchProc.Dispose()
+            }
+        }
+        $safetyComplete = $true
+    } finally {
+        if (-not $safetyComplete -and -not $alreadyUnstaged) {
+            try { Unstage-All -GitExe $GitExe -HasHead $HasHead } catch {}
         }
     }
 }
@@ -589,7 +590,7 @@ function Get-ConflictPaths {
 
 function Get-ConflictCopyPath {
     param([string]$Vault, [string]$RelativePath)
-    $originalPath = Join-Path $Vault $RelativePath
+    $originalPath = Join-Path $Vault ($RelativePath.Replace('/', '\'))
     $directory = Split-Path -Path $originalPath -Parent
     $stem = [System.IO.Path]::GetFileNameWithoutExtension($originalPath)
     $extension = [System.IO.Path]::GetExtension($originalPath)
@@ -844,6 +845,10 @@ try {
                 $copyPaths = New-Object 'System.Collections.Generic.List[string]'
                 foreach ($savedConflict in $savedConflicts) {
                     $copyPath = Get-ConflictCopyPath -Vault $resolvedVault -RelativePath $savedConflict.RelativePath
+                    $copyParent = Split-Path -Path $copyPath -Parent
+                    if ($copyParent -and -not (Test-Path -LiteralPath $copyParent -PathType Container)) {
+                        [void][System.IO.Directory]::CreateDirectory($copyParent)
+                    }
                     [System.IO.File]::WriteAllBytes($copyPath, [byte[]]$savedConflict.Bytes)
                     $copyPaths.Add($copyPath)
                 }
