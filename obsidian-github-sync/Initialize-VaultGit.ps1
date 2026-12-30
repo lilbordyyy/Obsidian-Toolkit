@@ -281,7 +281,7 @@ if ($largeFileCandidates.Count -gt 0) {
         $psi.RedirectStandardError = $true
         $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
         $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
-        $checkIgnoreProc = [System.Diagnostics.Process]::Start($psi)
+        $checkIgnoreProc = Start-ProcessWithBomFreeStdin -StartInfo $psi
         $errTask = $checkIgnoreProc.StandardError.ReadToEndAsync()
         $outTask = $checkIgnoreProc.StandardOutput.ReadToEndAsync()
         $payload = (($largeFileCandidates | ForEach-Object { $_.RelPath }) -join [char]0) + [char]0

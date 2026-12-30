@@ -371,6 +371,28 @@ function ConvertTo-NativeArgument {
     return $builder.ToString()
 }
 
+function Start-ProcessWithBomFreeStdin {
+    param([Parameter(Mandatory = $true)][System.Diagnostics.ProcessStartInfo]$StartInfo)
+    # .NET Framework constructs Process.StandardInput using Console.InputEncoding;
+    # under CP65001/UTF-8 BOM consoles that prepends EF BB BF onto redirected stdin.
+    $oldInputEncoding = $null
+    try {
+        try {
+            $oldInputEncoding = [Console]::InputEncoding
+            [Console]::InputEncoding = [System.Text.Encoding]::ASCII
+        } catch {
+            $oldInputEncoding = $null
+        }
+        $proc = [System.Diagnostics.Process]::Start($StartInfo)
+        [void]$proc.StandardInput
+        return $proc
+    } finally {
+        if ($null -ne $oldInputEncoding) {
+            try { [Console]::InputEncoding = $oldInputEncoding } catch {}
+        }
+    }
+}
+
 function Save-ObsidianToolsConfig {
     [CmdletBinding()]
     param(
@@ -553,6 +575,7 @@ Export-ModuleMember -Function @(
     'Format-NormalizedPath',
     'Get-NormalizedLocalPath',
     'ConvertTo-NativeArgument',
+    'Start-ProcessWithBomFreeStdin',
     'Find-Git',
     'Find-MarkItDown',
     'Invoke-GitCapture',

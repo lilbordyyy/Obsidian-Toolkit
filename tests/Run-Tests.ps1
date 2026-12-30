@@ -707,13 +707,13 @@ Write-Output ("AFTER_UNSET_EXISTS=" + (Test-Path Env:GCM_INTERACTIVE))
                 [PSCustomObject]@{ Value = ('AK' + 'IA' + ('E' * 16)); Rule = 'AWS access key' },
                 [PSCustomObject]@{ Value = ('s' + 'k-' + ('f' * 24)); Rule = 'sk API key' }
             )
+            $vault = Join-Path $tempRoot 'safety-secret-shared'
+            New-Item -ItemType Directory -Force -Path $vault | Out-Null
+            [void](Invoke-TestGit @('-C', $vault, 'init', '-b', 'main'))
+            [void](Invoke-TestGit @('-C', $vault, 'config', 'user.name', 'Test User'))
+            [void](Invoke-TestGit @('-C', $vault, 'config', 'user.email', 'test@example.invalid'))
             $caseNumber = 0
             foreach ($secretCase in $secretCases) {
-                $vault = Join-Path $tempRoot "safety-secret-$caseNumber"
-                New-Item -ItemType Directory -Force -Path $vault | Out-Null
-                [void](Invoke-TestGit @('-C', $vault, 'init', '-b', 'main'))
-                [void](Invoke-TestGit @('-C', $vault, 'config', 'user.name', 'Test User'))
-                [void](Invoke-TestGit @('-C', $vault, 'config', 'user.email', 'test@example.invalid'))
                 Write-Utf8NoBom (Join-Path $vault 'secret.txt') ("value=" + $secretCase.Value)
                 $logPath = Join-Path $tempRoot "safety-secret-$caseNumber.log"
                 $result = Invoke-PsScript -ScriptPath $syncScript -Arguments @(
@@ -877,14 +877,6 @@ exit /b 2
     # ------------------------------------------------------------
     # 4. Script AST & helper checks
     # ------------------------------------------------------------
-    Register-Test 'Setup & install-hourly-task preserve drive-root handling' {
-        Import-Module $commonModuleScript -Force
-        Assert-True ((Format-NormalizedPath -RawPath 'D:/') -ceq 'D:\') 'Shared module does not preserve drive roots.'
-
-        $installText = Get-Content -LiteralPath $installTaskScript -Raw -Encoding UTF8
-        Assert-Contains $installText '$cliVault' 'install-hourly-task.ps1 missing drive-root quote escaping'
-    }
-
     Register-Test 'Start-Setup.cmd launches setup.ps1 and exits cleanly on 0' {
         $launcher = Join-Path $repoRoot 'Start-Setup.cmd'
         Assert-True (Test-Path -LiteralPath $launcher -PathType Leaf) 'Start-Setup.cmd missing'
@@ -1047,6 +1039,20 @@ exit /b 2
         Assert-Contains $res.Output 'Explorer .xlsx menu:'
         Assert-Contains $res.Output 'Obsidian sync tasks:'
         Assert-Contains $res.Output 'Discovered Obsidian vaults: 0'
+        foreach ($label in @(
+            '1. Install MarkItDown Explorer',
+            '2. Uninstall MarkItDown Explorer',
+            '3. Install Hourly Obsidian GitHub Sync task',
+            '4. Uninstall Hourly Obsidian GitHub Sync task',
+            '5. Run Vault Health Check',
+            '6. Sync Vault Now',
+            '7. View Sync Log',
+            '8. Bootstrap Vault for Git Sync',
+            '9. Manage the optional otw PATH shim',
+            '0. Exit'
+        )) {
+            Assert-Contains $res.Output $label
+        }
         Assert-Contains $res.Output 'Goodbye.'
     }
 
@@ -1163,27 +1169,6 @@ exit /b 2
             Assert-True (Test-Path -LiteralPath $syncNowLog -PathType Leaf) 'Sync Now did not write to -SyncLogPath.'
             $remoteHead = Invoke-TestGit @('-C', $bareRemote, 'rev-parse', '--verify', 'refs/heads/main')
             Assert-True ($remoteHead.ExitCode -eq 0) "Sync Now did not update the bare remote: $($remoteHead.Output)"
-        }
-    }
-
-    Register-Test 'Setup: menu retains options 1-8 and exit option 0' {
-        $appData = Join-Path $tempRoot 'appdata-menu'
-        New-Item -ItemType Directory -Force -Path $appData | Out-Null
-        $res = Invoke-PsScript -ScriptPath $setupScript -EnvOverrides @{ APPDATA = $appData } -StdinText '0'
-        Assert-True ($res.ExitCode -eq 0) "Setup menu exit failed: $($res.Output)"
-        foreach ($label in @(
-            '1. Install MarkItDown Explorer',
-            '2. Uninstall MarkItDown Explorer',
-            '3. Install Hourly Obsidian GitHub Sync task',
-            '4. Uninstall Hourly Obsidian GitHub Sync task',
-            '5. Run Vault Health Check',
-            '6. Sync Vault Now',
-            '7. View Sync Log',
-            '8. Bootstrap Vault for Git Sync',
-            '9. Manage the optional otw PATH shim',
-            '0. Exit'
-        )) {
-            Assert-Contains $res.Output $label
         }
     }
 
@@ -2563,8 +2548,10 @@ Write-Output "MOCK_RECURSIVE=$($Recursive.IsPresent)"
         Import-Module $commonModuleScript -Force
         Assert-True ((Format-NormalizedPath -RawPath 'D:/') -ceq 'D:\') 'Format-NormalizedPath did not preserve the D:\ drive root.'
         Assert-True ((Get-NormalizedLocalPath -Path 'D:\') -ceq 'D:\') 'Get-NormalizedLocalPath did not preserve the D:\ drive root.'
+        $installText = Get-Content -LiteralPath $installTaskScript -Raw -Encoding UTF8
+        Assert-Contains $installText '$cliVault' 'install-hourly-task.ps1 missing drive-root quote escaping'
         $helperNames = @(
-            'Format-NormalizedPath', 'Get-NormalizedLocalPath', 'ConvertTo-NativeArgument', 'Find-Git', 'Find-MarkItDown',
+            'Format-NormalizedPath', 'Get-NormalizedLocalPath', 'ConvertTo-NativeArgument', 'Start-ProcessWithBomFreeStdin', 'Find-Git', 'Find-MarkItDown',
             'Invoke-GitCapture', 'Invoke-GitCaptureWithUtf8OutputEncoding', 'Assert-GitRefName',
             'Assert-TaskName', 'Test-JsonText', 'ConvertFrom-JsonCompat', 'Get-VaultDisplayName',
             'Get-DiscoveredVaults', 'Resolve-VaultPath', 'Get-RootScheduledTask',
@@ -2680,7 +2667,58 @@ Write-Output "MOCK_RECURSIVE=$($Recursive.IsPresent)"
             Assert-Contains (Get-Content -LiteralPath $naCopies[0].FullName -Raw -Encoding UTF8) 'local nonascii'
         }
 
-        Register-Test 'Initialize-VaultGit audit: check-ignore non-ASCII, trailing backslash, and -NoPopup forward' {
+        Register-Test 'GitSync: ConflictCopy recreates deleted subdirectory for modify/delete conflict copy' {
+            $remote = Join-Path $tempRoot 'cc-deldir-remote.git'
+            $cloneA = Join-Path $tempRoot 'cc-deldir-a'
+            $cloneB = Join-Path $tempRoot 'cc-deldir-b'
+            $logFile = Join-Path $tempRoot 'cc-deldir.log'
+            $statusFile = Join-Path $tempRoot 'cc-deldir-status.json'
+
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                & git init --bare -b main $remote 2>&1 | Out-Null
+                & git clone $remote $cloneA 2>&1 | Out-Null
+                & git -C $cloneA checkout -B main 2>&1 | Out-Null
+                & git -C $cloneA config user.name 'Test' 2>&1 | Out-Null
+                & git -C $cloneA config user.email 'test@example.invalid' 2>&1 | Out-Null
+                Write-Utf8NoBom (Join-Path $cloneA '.gitignore') ".trash/`n"
+                Write-Utf8NoBom (Join-Path $cloneA 'SubDir\Note.md') 'base note'
+                & git -C $cloneA add -A 2>&1 | Out-Null
+                & git -C $cloneA commit -m 'base' 2>&1 | Out-Null
+                & git -C $cloneA push -u origin main 2>&1 | Out-Null
+                Assert-True ($LASTEXITCODE -eq 0) 'cloneA initial push failed.'
+
+                & git clone -b main $remote $cloneB 2>&1 | Out-Null
+                & git -C $cloneB config user.name 'Remote' 2>&1 | Out-Null
+                & git -C $cloneB config user.email 'remote@example.invalid' 2>&1 | Out-Null
+                & git -C $cloneB rm 'SubDir/Note.md' 2>&1 | Out-Null
+                & git -C $cloneB commit -m 'remote delete SubDir/Note.md' 2>&1 | Out-Null
+                & git -C $cloneB push origin main 2>&1 | Out-Null
+                Assert-True ($LASTEXITCODE -eq 0) 'cloneB delete push failed.'
+
+                Write-Utf8NoBom (Join-Path $cloneA 'SubDir\Note.md') 'local edit in deleted subdir'
+                & git -C $cloneA add -A 2>&1 | Out-Null
+                & git -C $cloneA commit -m 'local edit SubDir/Note.md' 2>&1 | Out-Null
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
+
+            $res = Invoke-PsScript -ScriptPath $syncScript -Arguments @('-VaultPath', $cloneA, '-SyncStrategy', 'ConflictCopy', '-LogPath', $logFile, '-StatusPath', $statusFile, '-NoPopup')
+            Assert-True ($res.ExitCode -eq 0) "ConflictCopy failed on deleted subdir modify/delete conflict: $($res.Output)"
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $cloneA 'SubDir\Note.md'))) 'Expected remote deletion of SubDir/Note.md to be honored.'
+            $subCopies = @(Get-ChildItem -LiteralPath (Join-Path $cloneA 'SubDir') -Filter 'Note (sync-conflict *).md' -File)
+            Assert-True ($subCopies.Count -eq 1) "Expected 1 conflict copy in recreated SubDir, found $($subCopies.Count)."
+            Assert-Contains (Get-Content -LiteralPath $subCopies[0].FullName -Raw -Encoding UTF8) 'local edit in deleted subdir'
+            $status = Get-Content -LiteralPath $statusFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            Assert-True ($status.outcome -eq 'ConflictCopy') "Expected ConflictCopy outcome, got $($status.outcome)."
+            $dirtyAfter = (Invoke-TestGit @('-C', $cloneA, 'status', '--porcelain')).Output.Trim()
+            Assert-True ($dirtyAfter.Length -eq 0) "Expected clean worktree after ConflictCopy, got: $dirtyAfter"
+            $remoteFiles = (Invoke-TestGit @('--git-dir', $remote, 'ls-tree', '-r', '--name-only', 'refs/heads/main')).Output
+            Assert-Contains $remoteFiles 'SubDir/Note (sync-conflict '
+        }
+
+        Register-Test 'Initialize-VaultGit audit: check-ignore non-ASCII, UTF-8 BOM stdin, trailing backslash, and -NoPopup forward' {
             $vault = Join-Path $tempRoot 'audit-init-vault'
             $logFile = Join-Path $tempRoot 'audit-init.log'
             $nonAsciiBig = ('big-' + [string][char]0x00E9 + '.bin')
@@ -2688,9 +2726,12 @@ Write-Output "MOCK_RECURSIVE=$($Recursive.IsPresent)"
             Write-Utf8NoBom (Join-Path $vault '.gitignore') "$nonAsciiBig`n"
             $payload = New-Object byte[] 1200000
             [System.IO.File]::WriteAllBytes((Join-Path $vault $nonAsciiBig), $payload)
-            $res = Invoke-PsScript -ScriptPath $initializeVaultGitScript -Arguments @('-VaultPath', "$vault\", '-UserName', 'Test', '-UserEmail', 'test@example.com', '-SkipInitialSync', '-NonInteractive', '-LargeFileWarnMB', '1', '-LogPath', $logFile)
+            $bomRunner = Join-Path $tempRoot 'run-init-bom.ps1'
+            $bomCode = "[Console]::InputEncoding = New-Object System.Text.UTF8Encoding(`$true)`r`n& '$($initializeVaultGitScript.Replace("'", "''"))' -VaultPath '$($vault.Replace("'", "''"))\' -UserName 'Test' -UserEmail 'test@example.com' -SkipInitialSync -NonInteractive -LargeFileWarnMB 1 -LogPath '$($logFile.Replace("'", "''"))'"
+            Write-Utf8NoBom $bomRunner $bomCode
+            $res = Invoke-PsScript -ScriptPath $bomRunner
             Assert-True ($res.ExitCode -eq 0) "Initialize-VaultGit failed: $($res.Output)"
-            Assert-True ($res.Output.IndexOf('Large vault file', [System.StringComparison]::Ordinal) -lt 0) "Ignored non-ASCII large file should not warn: $($res.Output)"
+            Assert-True ($res.Output.IndexOf('Large vault file', [System.StringComparison]::Ordinal) -lt 0) "Ignored non-ASCII large file should not warn under UTF-8 BOM stdin: $($res.Output)"
             $initSrc = Get-Content -LiteralPath $initializeVaultGitScript -Raw -Encoding UTF8
             Assert-Contains $initSrc 'if ($NoPopup -or $NonInteractive) { $syncArguments.NoPopup = $true }'
         }
