@@ -37,7 +37,7 @@ jobs:
           $safeTag = $env:TAG -replace '[^A-Za-z0-9._-]', '-'
 
           $stageRoot = Join-Path $env:RUNNER_TEMP 'release-stage'
-          $stageDir = Join-Path $stageRoot 'Obsidian-Tools-for-Windows'
+          $stageDir = Join-Path $stageRoot 'Obsidian-Toolkit'
           if (Test-Path -LiteralPath $stageRoot) {
             Remove-Item -LiteralPath $stageRoot -Recurse -Force
           }
@@ -61,7 +61,7 @@ jobs:
             Copy-Item -LiteralPath $item -Destination (Join-Path $stageDir $item) -Recurse -Force
           }
 
-          $zipName = "Obsidian-Tools-for-Windows-$safeTag.zip"
+          $zipName = "Obsidian-Toolkit-$safeTag.zip"
           $zipPath = Join-Path $env:RUNNER_TEMP $zipName
           Compress-Archive -LiteralPath $stageDir -DestinationPath $zipPath -Force
 

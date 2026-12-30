@@ -890,7 +890,7 @@ exit /b 2
         Assert-True (Test-Path -LiteralPath $launcher -PathType Leaf) 'Start-Setup.cmd missing'
         $res = Invoke-CmdLauncher -LauncherPath $launcher -StdinText '0'
         Assert-True ($res.ExitCode -eq 0) "Expected exit 0, got $($res.ExitCode). Output:`n$($res.Output)"
-        Assert-Contains $res.Output '=== Obsidian Tools for Windows ==='
+        Assert-Contains $res.Output '=== Obsidian Toolkit ==='
     }
 
     Register-Test 'Start-Setup.cmd works from path with spaces, [brackets], and &' {
@@ -903,7 +903,7 @@ exit /b 2
         $launcher = Join-Path $specialDir 'Start-Setup.cmd'
         $res = Invoke-CmdLauncher -LauncherPath $launcher -StdinText '0'
         Assert-True ($res.ExitCode -eq 0) "Expected exit 0, got $($res.ExitCode). Output:`n$($res.Output)"
-        Assert-Contains $res.Output '=== Obsidian Tools for Windows ==='
+        Assert-Contains $res.Output '=== Obsidian Toolkit ==='
     }
 
     Register-Test 'Start-Setup.cmd exits 1 with extract message when setup.ps1 is missing' {
