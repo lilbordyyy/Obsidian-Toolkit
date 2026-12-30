@@ -4,10 +4,13 @@
 
 <p><strong>Right-click Markdown conversion, hourly GitHub backups, and vault checks — no admin rights.</strong></p>
 
-[![CI](https://img.shields.io/github/actions/workflow/status/lilbordyyy/Obsidian-Toolkit/ps-syntax.yml?branch=main&style=flat-square&label=CI&labelColor=0D1117&color=161B22)](https://github.com/lilbordyyy/Obsidian-Toolkit/actions/workflows/ps-syntax.yml)
-[![Release](https://img.shields.io/github/v/release/lilbordyyy/Obsidian-Toolkit?style=flat-square&label=Release&labelColor=0D1117&color=161B22)](https://github.com/lilbordyyy/Obsidian-Toolkit/releases)
-[![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-161B22?style=flat-square&labelColor=0D1117)](https://github.com/lilbordyyy/Obsidian-Toolkit#quick-start)
-[![License](https://img.shields.io/badge/License-MIT-161B22?style=flat-square&labelColor=0D1117)](LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/lilbordyyy/Obsidian-Toolkit/ps-syntax.yml?branch=main&style=flat-square&label=CI&logo=githubactions&logoColor=E6EDF3&labelColor=0D1117)](https://github.com/lilbordyyy/Obsidian-Toolkit/actions/workflows/ps-syntax.yml)
+[![CodeQL](https://img.shields.io/github/actions/workflow/status/lilbordyyy/Obsidian-Toolkit/github-code-scanning/codeql?style=flat-square&label=CodeQL&logo=github&logoColor=E6EDF3&labelColor=0D1117)](https://github.com/lilbordyyy/Obsidian-Toolkit/actions/workflows/github-code-scanning/codeql)
+[![Release](https://img.shields.io/github/v/release/lilbordyyy/Obsidian-Toolkit?style=flat-square&label=Release&logo=github&logoColor=E6EDF3&labelColor=0D1117&color=1F6FEB)](https://github.com/lilbordyyy/Obsidian-Toolkit/releases)
+[![Downloads](https://img.shields.io/github/downloads/lilbordyyy/Obsidian-Toolkit/total?style=flat-square&label=Downloads&logo=github&logoColor=E6EDF3&labelColor=0D1117&color=2EA043)](https://github.com/lilbordyyy/Obsidian-Toolkit/releases)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-8957E5?style=flat-square&logo=windows11&logoColor=E6EDF3&labelColor=0D1117)](https://github.com/lilbordyyy/Obsidian-Toolkit#quick-start)
+[![Zero Admin](https://img.shields.io/badge/Zero%20Admin-PowerShell-238636?style=flat-square&logo=powershell&logoColor=E6EDF3&labelColor=0D1117)](#highlights)
+[![License](https://img.shields.io/badge/License-MIT-30363D?style=flat-square&labelColor=0D1117)](LICENSE)
 
 <p><a href="#quick-start">Quick Start</a> · <a href="#faq">FAQ</a> · <a href="#guides">Guides</a> · <a href="https://github.com/lilbordyyy/Obsidian-Toolkit/releases">Releases</a></p>
 
