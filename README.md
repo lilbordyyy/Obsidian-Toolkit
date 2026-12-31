@@ -61,19 +61,29 @@ The `otw` PATH command is opt-in. Run `obsidian-tools.ps1 install-shim` to add i
 <details>
 <summary><strong>FAQ</strong></summary>
 
-**What does this tool do?**
-Adds a right-click converter for PDF/Word/Excel/PowerPoint files to Markdown, backs up your Obsidian vault to GitHub every hour or on demand, and checks your vault for broken links or oversized files.
+**What does this tool do?**<br>
+- Adds a right-click converter for PDF, Word, Excel, and PowerPoint files to Markdown.
+- Backs up your Obsidian vault to GitHub every hour or on demand.
+- Checks your vault for broken links or oversized files.
 
-**Do I need admin rights or coding skills?**
-No. Everything runs under your own Windows account using the `Start-Setup.cmd` menu.
+---
 
-**Why did Windows show a security warning when I opened `Start-Setup.cmd`?**
-The scripts are open source and not digitally signed, so Windows SmartScreen warns on downloaded ZIPs. Right-click the ZIP, open Properties, check Unblock, and extract it first.
+**Do I need admin rights or coding skills?**<br>
+**No.** Everything runs under your own Windows account using the `Start-Setup.cmd` menu.
 
-**Does this upload my private notes anywhere?**
+---
+
+**Why did Windows show a security warning when I opened `Start-Setup.cmd`?**<br>
+The scripts are open source and not digitally signed, so Windows SmartScreen warns on downloaded ZIPs. Right-click the ZIP, open Properties, check **Unblock**, and extract it first.
+
+---
+
+**Does this upload my private notes anywhere?**<br>
 Only if you turn on the hourly GitHub backup tool, which pushes to your own GitHub repo (make it Private for personal vaults). The other two tools stay 100% on your PC.
 
-**How do I undo or remove it?**
+---
+
+**How do I undo or remove it?**<br>
 Open `Start-Setup.cmd` and pick the Uninstall option for each tool, then delete the folder.
 
 </details>
