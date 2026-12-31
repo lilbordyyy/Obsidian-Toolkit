@@ -1,31 +1,39 @@
 <div align="center">
 
-# Obsidian Toolkit
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/hero-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/hero-light.svg">
+  <img src="docs/hero-dark.svg" width="880" alt="Obsidian Toolkit menu and vault health check output">
+</picture>
 
-<p><strong>Right-click Markdown conversion, hourly GitHub backups, and vault checks — no admin rights.</strong></p>
-
-[![CI](https://img.shields.io/github/actions/workflow/status/lilbordyyy/Obsidian-Toolkit/ps-syntax.yml?branch=main&style=flat-square&label=CI&logo=githubactions&logoColor=E6EDF3&labelColor=0D1117)](https://github.com/lilbordyyy/Obsidian-Toolkit/actions/workflows/ps-syntax.yml)
-[![CodeQL](https://img.shields.io/github/actions/workflow/status/lilbordyyy/Obsidian-Toolkit/github-code-scanning/codeql?style=flat-square&label=CodeQL&logo=github&logoColor=E6EDF3&labelColor=0D1117)](https://github.com/lilbordyyy/Obsidian-Toolkit/actions/workflows/github-code-scanning/codeql)
-[![Release](https://img.shields.io/github/v/release/lilbordyyy/Obsidian-Toolkit?style=flat-square&label=Release&logo=github&logoColor=E6EDF3&labelColor=0D1117&color=1F6FEB)](https://github.com/lilbordyyy/Obsidian-Toolkit/releases)
-[![Downloads](https://img.shields.io/github/downloads/lilbordyyy/Obsidian-Toolkit/total?style=flat-square&label=Downloads&logo=github&logoColor=E6EDF3&labelColor=0D1117&color=2EA043)](https://github.com/lilbordyyy/Obsidian-Toolkit/releases)
-[![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-8957E5?style=flat-square&logo=windows11&logoColor=E6EDF3&labelColor=0D1117)](https://github.com/lilbordyyy/Obsidian-Toolkit#quick-start)
-[![Zero Admin](https://img.shields.io/badge/Zero%20Admin-PowerShell-238636?style=flat-square&logo=powershell&logoColor=E6EDF3&labelColor=0D1117)](#highlights)
-[![License](https://img.shields.io/badge/License-MIT-30363D?style=flat-square&labelColor=0D1117)](LICENSE)
-
-<p><a href="#quick-start">Quick Start</a> · <a href="#faq">FAQ</a> · <a href="#guides">Guides</a> · <a href="https://github.com/lilbordyyy/Obsidian-Toolkit/releases">Releases</a></p>
-
-<img src="docs/hero-preview.svg" width="860" alt="Obsidian Toolkit menu and vault health check output">
+<p><a href="#quick-start">Quick Start</a> · <a href="#spec">Tools</a> · <a href="#faq">FAQ</a> · <a href="https://github.com/lilbordyyy/Obsidian-Toolkit/releases">Releases</a></p>
 
 </div>
 
-## Highlights
+User-scoped PowerShell tools for Windows 10 and 11. Tested on both Windows PowerShell 5.1 and PowerShell 7+. No extra Obsidian plugins required.
 
-- **Zero Admin Rights:** User-scoped PowerShell scripts tested on both Windows PowerShell 5.1 and PowerShell 7+.
-- **Double-Click Setup:** Open `Start-Setup.cmd` for a clean install, uninstall, and run menu — no terminal required.
-- **Vault Setup:** Setup discovers Obsidian vaults, shows live tool and sync status, and provides Sync Now, a sync log viewer, and a guided Git setup wizard.
-- **Unified CLI:** `obsidian-tools.ps1` provides `status`, `check`, `sync`, `convert`, `init`, and configuration commands.
-- **3 Focused Tools:** File Explorer [MarkItDown](https://github.com/microsoft/markitdown) conversion, hourly Task Scheduler GitHub sync, and vault health audits with optional dry-run-first repairs.
-- **No Extra Obsidian Plugins:** Runs outside Obsidian so your vault stays lean.
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/bento-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/bento-light.svg">
+  <img src="docs/bento-dark.svg" width="880" alt="Obsidian Toolkit feature overview">
+</picture>
+
+</div>
+
+## Spec
+
+| Tool | What it does |
+| :--- | :--- |
+| [`Start-Setup.cmd`](Start-Setup.cmd) / [`setup.ps1`](setup.ps1) | Double-click launcher and menu with vault discovery, live status, manual sync, log viewing, and guided Git setup. Option 1 configures conversion output and formats; option 5 saves a checklist report; option 9 manages the optional `otw` command. |
+| [`obsidian-tools.ps1`](obsidian-tools.ps1) | Unified CLI for `status`, `check`, `sync`, `convert`, `init`, and user configuration (`config`, `config set`, `config reset`, `install-shim`, `uninstall-shim`). |
+| [`lib/`](lib/) | Shared PowerShell helpers used by the toolkit scripts. |
+| [`markitdown-explorer/`](markitdown-explorer/) | Adds a right-click File Explorer option to convert `.pdf`, `.docx`, `.pptx`, and `.xlsx` files to Markdown using [MarkItDown](https://github.com/microsoft/markitdown). |
+| [`obsidian-github-sync/`](obsidian-github-sync/) | Backs up your vault to GitHub every hour via Task Scheduler. Checks staged files for oversized content and common secrets, supports fast-forward, rebase, and conflict-copy sync, and records sync health. |
+| [`vault-health-check/`](vault-health-check/) | Checks vault links, frontmatter, attachments, large files, and Git status. The repair script previews changes first, moves unused attachments to `.trash`, and backs up applied edits. |
+
+Each folder also has its own `README.md` if you want to run a script directly.
 
 ## Quick Start
 
@@ -36,22 +44,7 @@ Extract this folder into a **permanent location** (for example `C:\Tools\Obsidia
 3. Right-click the `.zip` -> **Extract All...** into `C:\Tools` (creates `C:\Tools\Obsidian-Toolkit`).
 4. Double-click **`Start-Setup.cmd`** to open the menu. If SmartScreen shows **"Windows protected your PC"**, click **More info** -> **Run anyway**.
 
-## What's Inside
-
-| Tool | What it does |
-| :--- | :--- |
-| [`Start-Setup.cmd`](Start-Setup.cmd) / [`setup.ps1`](setup.ps1) | Double-click launcher and menu with vault discovery, live status, manual sync, log viewing, and guided Git setup. Option 1 configures conversion output and formats; option 5 can save a checklist report; option 9 manages the optional `otw` command. |
-| [`obsidian-tools.ps1`](obsidian-tools.ps1) | Unified command line for status, health checks, sync, conversion, Git setup, and user configuration. |
-| [`lib/`](lib/) | Shared PowerShell helpers used by the toolkit scripts. |
-| [`markitdown-explorer/`](markitdown-explorer/) | Adds a right-click option in File Explorer to convert `.pdf`, `.docx`, `.pptx`, and `.xlsx` files to Markdown using [MarkItDown](https://github.com/microsoft/markitdown). |
-| [`obsidian-github-sync/`](obsidian-github-sync/) | Backs up your vault to GitHub every hour with Task Scheduler. It checks staged files for oversized content and common secrets, supports fast-forward, rebase, and conflict-copy sync, and records sync health. |
-| [`vault-health-check/`](vault-health-check/) | Checks vault links, frontmatter, attachments, large files, and Git status. Its separate repair script previews changes first, moves unused attachments to `.trash`, and backs up applied changes. |
-
-Each folder also has its own `README.md` if you want to run a script directly.
-
-## Command Line
-
-Run commands from the extracted toolkit folder:
+### Command Line
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\obsidian-tools.ps1 status
@@ -59,9 +52,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\obsidian-tools.ps1 check -
 powershell -NoProfile -ExecutionPolicy Bypass -File .\obsidian-tools.ps1 sync -Vault "C:\Notes\My Vault"
 ```
 
-`-Vault` accepts a discovered vault name or a folder path. If it is omitted, the CLI uses `defaultVault` from `%LOCALAPPDATA%\ObsidianTools\config.json`. Set defaults with `obsidian-tools.ps1 config set <key> <value>`; explicit command-line options take precedence. Use `config` to view settings or `config reset` to restore defaults. `-ConfigPath` and `OBSIDIAN_TOOLS_CONFIG` can select another config file.
+`-Vault` accepts a discovered vault name or a folder path. When omitted, it reads `defaultVault` from `%LOCALAPPDATA%\ObsidianTools\config.json`. Override the config path with `-ConfigPath` or `OBSIDIAN_TOOLS_CONFIG`.
 
-The `otw` PATH command is opt-in. Run `obsidian-tools.ps1 install-shim` to install it under `%LOCALAPPDATA%\ObsidianTools\bin` and add that user-scoped folder to PATH. Run `obsidian-tools.ps1 uninstall-shim` to remove the command and its PATH entry. Neither operation needs administrator rights.
+The `otw` PATH command is opt-in. Run `obsidian-tools.ps1 install-shim` to add it under `%LOCALAPPDATA%\ObsidianTools\bin`, or `uninstall-shim` to remove it. Neither needs admin rights.
 
 ## Guides
 
@@ -87,7 +80,7 @@ Open `Start-Setup.cmd` and pick the Uninstall option for each tool, then delete 
 </details>
 
 <details>
-<summary><strong>Git / PowerShell Setup & Sample Output</strong></summary>
+<summary><strong>Git / PowerShell Setup &amp; Sample Output</strong></summary>
 
 ```powershell
 git clone https://github.com/lilbordyyy/Obsidian-Toolkit.git
@@ -111,12 +104,12 @@ Sample output (`vault-health-check`):
 </details>
 
 <details>
-<summary><strong>Requirements & Automated Tests</strong></summary>
+<summary><strong>Requirements &amp; Automated Tests</strong></summary>
 
 - Windows 10 or 11 (PowerShell 5.1+ or 7+)
 - Git (only for `obsidian-github-sync` and Git checks)
 - `winget` (only if you want `markitdown-explorer` to auto-install `uv`)
-- [MarkItDown](https://github.com/microsoft/markitdown) (the installer can grab `uv` and `markitdown[pdf,docx,pptx,xlsx]` for you if missing)
+- [MarkItDown](https://github.com/microsoft/markitdown) (the installer can grab `uv` and `markitdown[pdf,docx,pptx,xlsx]` if missing)
 
 Run the automated test suite locally (runs on both PowerShell 5.1 and 7+ in CI):
 
