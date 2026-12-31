@@ -19,15 +19,6 @@
 
 User-scoped PowerShell tools for Windows 10 and 11. Tested on both Windows PowerShell 5.1 and PowerShell 7+. No extra Obsidian plugins required.
 
-<div align="center">
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/bento-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/bento-light.svg">
-  <img src="docs/bento-dark.svg" width="880" alt="Obsidian Toolkit feature overview">
-</picture>
-
-</div>
 
 ## Spec
 
