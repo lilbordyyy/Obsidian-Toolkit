@@ -1,4 +1,4 @@
-name: Build Release ZIP
+name: Build Release Assets
 
 on:
   release:
@@ -73,3 +73,67 @@ jobs:
             throw "gh release upload failed with exit code $LASTEXITCODE"
           }
           Write-Host "Uploaded $zipName to release $env:TAG"
+
+      - name: Build and upload Windows installer
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          if ([string]::IsNullOrWhiteSpace($env:TAG)) {
+            throw 'Release tag is empty.'
+          }
+          $safeTag = $env:TAG -replace '[^A-Za-z0-9._-]', '-'
+          $appVersion = ($safeTag -replace '^[vV]', '')
+          if ([string]::IsNullOrWhiteSpace($appVersion)) {
+            $appVersion = '1.0.0'
+          }
+
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc -and (Test-Path -LiteralPath 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe')) {
+            $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          }
+          if (-not $iscc) {
+            Write-Host 'Inno Setup not preinstalled; installing via Chocolatey...'
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "choco install innosetup failed with exit code $LASTEXITCODE"
+            }
+            $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+            if (-not $iscc -and (Test-Path -LiteralPath 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe')) {
+              $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+            }
+          }
+          if (-not $iscc) {
+            throw 'ISCC.exe not found after installation attempt.'
+          }
+
+          $outDir = Join-Path $env:RUNNER_TEMP 'installer-out'
+          if (Test-Path -LiteralPath $outDir) {
+            Remove-Item -LiteralPath $outDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $baseName = "Obsidian-Toolkit-$safeTag-Setup"
+          & $iscc "/DMyAppVersion=$appVersion" "/DMyOutputDir=$outDir" "/DMyOutputBaseFilename=$baseName" 'installer\obsidian-toolkit.iss'
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC failed with exit code $LASTEXITCODE"
+          }
+
+          $exeName = "$baseName.exe"
+          $exePath = Join-Path $outDir $exeName
+          if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+            throw "Expected installer not found: $exePath"
+          }
+          $size = (Get-Item -LiteralPath $exePath).Length
+          $hash = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash
+          Write-Host "Built $exeName ($size bytes, SHA256: $hash)"
+
+          gh release upload --repo $env:REPO --clobber -- $env:TAG $exePath
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release upload failed with exit code $LASTEXITCODE"
+          }
+          Write-Host "Uploaded $exeName to release $env:TAG"
