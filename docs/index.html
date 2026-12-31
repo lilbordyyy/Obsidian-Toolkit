@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Obsidian Toolkit — Windows PowerShell tools for Obsidian</title>
+  <meta name="description" content="Right-click file conversion, hourly GitHub sync, and vault health checks. Zero admin rights and zero extra Obsidian plugins.">
+  <meta name="color-scheme" content="light dark">
+  <link rel="stylesheet" href="tokens.css">
+  <link rel="stylesheet" href="site.css">
+</head>
+<body>
+  <a class="gl-skip" href="#main">Skip to content</a>
+
+  <header class="gl-header">
+    <div class="gl-container gl-header-inner">
+      <a class="gl-brand" href="#top">
+        <span class="gl-brand-mark" aria-hidden="true">G</span>
+        <span>Obsidian Toolkit</span>
+      </a>
+      <nav class="gl-nav" aria-label="Primary">
+        <a href="#overview">Overview</a>
+        <a href="#spec">Spec</a>
+        <a href="#quick-start">Quick Start</a>
+        <button class="gl-theme-btn" type="button" id="theme-toggle" aria-label="Toggle color theme">Theme</button>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <section id="top" class="gl-band">
+      <div class="gl-container">
+        <span class="gl-eyebrow">Windows 10 / 11 · PowerShell</span>
+        <h1 class="gl-h1">Keep your vault backed up and clean.</h1>
+        <p class="gl-lead">Right-click file conversion, hourly GitHub sync, and vault health checks. Zero admin rights and zero extra Obsidian plugins.</p>
+        <div class="gl-actions">
+          <a class="gl-btn gl-btn--primary" href="https://github.com/lilbordyyy/Obsidian-Toolkit/releases">Download Release</a>
+          <a class="gl-btn" href="https://github.com/lilbordyyy/Obsidian-Toolkit">View Repo</a>
+        </div>
+        <div class="gl-hero-media">
+          <picture>
+            <source media="(prefers-color-scheme: dark)" srcset="hero-dark.svg">
+            <source media="(prefers-color-scheme: light)" srcset="hero-light.svg">
+            <img src="hero-dark.svg" width="880" height="280" alt="Obsidian Toolkit — Windows PowerShell tools for Obsidian hero preview">
+          </picture>
+        </div>
+      </div>
+    </section>
+
+    <section id="overview" class="gl-band gl-band--alt">
+      <div class="gl-container">
+        <span class="gl-eyebrow">Three Focused Tools</span>
+        <h2 class="gl-h2">Built for PowerShell 5.1 and 7+.</h2>
+        <div class="gl-bento">
+        <article class="gl-card gl-card--wide">
+          <span class="gl-card-kicker">Converter</span>
+          <h3>MarkItDown Explorer</h3>
+          <p>Right-click .pdf, .docx, .pptx, and .xlsx files in File Explorer to convert them straight to Markdown.</p>
+        </article>
+        <article class="gl-card gl-card--wide">
+          <span class="gl-card-kicker">Backup</span>
+          <h3>Hourly GitHub Sync</h3>
+          <p>Task Scheduler sync checks for secrets and oversized files before pushing to your private repo.</p>
+        </article>
+        <article class="gl-card">
+          <span class="gl-card-kicker">Audit</span>
+          <h3>Vault Health Check</h3>
+          <p>Scans broken wikilinks, frontmatter, attachments, and large files. Repair mode previews changes first.</p>
+        </article>
+        <article class="gl-card">
+          <span class="gl-card-kicker">Launcher</span>
+          <h3>Start-Setup.cmd</h3>
+          <p>Double-click menu with vault discovery, live status, sync logs, and guided Git setup.</p>
+        </article>
+        <article class="gl-card">
+          <span class="gl-card-kicker">CLI</span>
+          <h3>obsidian-tools.ps1</h3>
+          <p>Scriptable status, check, sync, convert, init, and optional user-scoped otw shim commands.</p>
+        </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="spec" class="gl-band">
+      <div class="gl-container">
+        <span class="gl-eyebrow">Modules</span>
+        <h2 class="gl-h2">Entrypoints and script layout.</h2>
+        <div class="gl-table-wrap">
+          <table class="gl-table">
+            <thead>
+              <tr><th>Path</th><th>Role</th><th>Admin Needed</th></tr>
+            </thead>
+            <tbody>
+            <tr><td><code>Start-Setup.cmd</code></td><td>Double-click interactive menu</td><td>No</td></tr>
+            <tr><td><code>obsidian-tools.ps1</code></td><td>Unified CLI for status, check, sync, convert</td><td>No</td></tr>
+            <tr><td><code>markitdown-explorer/</code></td><td>Explorer context menu installer and converter</td><td>No</td></tr>
+            <tr><td><code>obsidian-github-sync/</code></td><td>Hourly Task Scheduler Git backup scripts</td><td>No</td></tr>
+            <tr><td><code>vault-health-check/</code></td><td>Vault audit and dry-run-first repair scripts</td><td>No</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="quick-start" class="gl-band gl-band--alt">
+      <div class="gl-container">
+        <span class="gl-eyebrow">Quick Start</span>
+        <h2 class="gl-h2">Run from the command line.</h2>
+        <p class="gl-lead">Extract the release ZIP to a permanent folder like C:\Tools\Obsidian-Toolkit and run Start-Setup.cmd or the CLI.</p>
+        <pre class="gl-code"><code>powershell -NoProfile -ExecutionPolicy Bypass -File .\obsidian-tools.ps1 status
+powershell -NoProfile -ExecutionPolicy Bypass -File .\obsidian-tools.ps1 check -Vault &quot;My Vault&quot;
+powershell -NoProfile -ExecutionPolicy Bypass -File .\obsidian-tools.ps1 sync -Vault &quot;C:\Notes\My Vault&quot;</code></pre>
+      </div>
+    </section>
+
+    <section id="faq" class="gl-band">
+      <div class="gl-container">
+        <span class="gl-eyebrow">FAQ</span>
+        <h2 class="gl-h2">Common questions.</h2>
+        <div class="gl-faq">
+        <details>
+          <summary>Do I need admin rights?</summary>
+          <p>No. Everything runs under your own Windows account.</p>
+        </details>
+        <details>
+          <summary>Why does Windows SmartScreen warn?</summary>
+          <p>The scripts are open source and unsigned. Unblock the ZIP in Properties before extracting.</p>
+        </details>
+        <details>
+          <summary>Does it upload my notes?</summary>
+          <p>Only if you enable hourly GitHub sync, which pushes to your own repo.</p>
+        </details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="gl-footer">
+    <div class="gl-container">
+      <div class="gl-footer-grid">
+        <div>
+          <h4>Obsidian Toolkit</h4>
+          <p style="margin:0;color:var(--gl-text-muted);font-size:14px;max-width:34ch;">User-scoped Windows PowerShell toolkit for Obsidian vaults. MIT licensed.</p>
+        </div>
+        <div>
+          <h4>Project</h4>
+          <ul>
+            <li><a href="https://github.com/lilbordyyy/Obsidian-Toolkit">GitHub Repo</a></li>
+            <li><a href="https://github.com/lilbordyyy/Obsidian-Toolkit/releases">Releases</a></li>
+          </ul>
+        </div>
+        <div>
+          <h4>Docs</h4>
+          <ul>
+            <li><a href="https://github.com/lilbordyyy/Obsidian-Toolkit/blob/main/CONTRIBUTING.md">Contributing</a></li>
+            <li><a href="https://github.com/lilbordyyy/Obsidian-Toolkit/blob/main/LICENSE">MIT License</a></li>
+          </ul>
+        </div>
+        <div>
+          <h4>More</h4>
+          <ul>
+            <li><a href="https://github.com/lilbordyyy">lilbordyyy</a></li>
+            <li><a href="https://lilbordyyy.github.io/Finance-HQ/">Finance HQ</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="gl-footer-meta">
+        <span>Built by <a href="https://github.com/lilbordyyy">lilbordyyy</a> · Gridline Design System</span>
+        <span>Built and tested with help from Google Antigravity.</span>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      var root = document.documentElement;
+      var btn = document.getElementById("theme-toggle");
+      var saved = localStorage.getItem("gl-theme");
+      if (saved === "light" || saved === "dark") {
+        root.setAttribute("data-theme", saved);
+      }
+      function label() {
+        var active = root.getAttribute("data-theme");
+        if (!active) {
+          active = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+        }
+        btn.textContent = active === "dark" ? "Light" : "Dark";
+      }
+      label();
+      btn.addEventListener("click", function () {
+        var current = root.getAttribute("data-theme");
+        if (!current) {
+          current = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+        }
+        var next = current === "dark" ? "light" : "dark";
+        root.setAttribute("data-theme", next);
+        localStorage.setItem("gl-theme", next);
+        label();
+      });
+    })();
+  </script>
+</body>
+</html>
