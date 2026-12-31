@@ -6,6 +6,13 @@
   <img src="docs/hero-dark.svg" width="880" alt="Obsidian Toolkit menu and vault health check output">
 </picture>
 
+<p>
+  <a href="https://github.com/lilbordyyy/Obsidian-Toolkit/releases"><img src="https://img.shields.io/github/v/release/lilbordyyy/Obsidian-Toolkit?style=flat&amp;label=release&amp;labelColor=0D1117&amp;color=FFC799" alt="Latest release"></a>
+  <a href="https://github.com/lilbordyyy/Obsidian-Toolkit/actions/workflows/ps-syntax.yml"><img src="https://img.shields.io/github/actions/workflow/status/lilbordyyy/Obsidian-Toolkit/ps-syntax.yml?branch=main&amp;style=flat&amp;label=CI&amp;labelColor=0D1117&amp;color=30D158" alt="CI status"></a>
+  <a href="https://github.com/lilbordyyy/Obsidian-Toolkit/releases"><img src="https://img.shields.io/github/downloads/lilbordyyy/Obsidian-Toolkit/total?style=flat&amp;label=downloads&amp;labelColor=0D1117&amp;color=409CFF" alt="Downloads"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-30363D?style=flat&amp;labelColor=0D1117" alt="License: MIT"></a>
+</p>
+
 <p><a href="#quick-start">Quick Start</a> · <a href="#spec">Tools</a> · <a href="#faq">FAQ</a> · <a href="https://github.com/lilbordyyy/Obsidian-Toolkit/releases">Releases</a></p>
 
 </div>
