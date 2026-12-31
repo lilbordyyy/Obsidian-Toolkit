@@ -74,7 +74,8 @@ powershell -ExecutionPolicy Bypass -File .\sync-vault-github.ps1 -VaultPath "C:\
 
 `.syncignore` contains one relative path or wildcard pattern per line. Lines starting with `#` are comments. Matching files skip both staged size and secret checks. Safety checks can also be disabled with `-SkipSafetyGates`.
 
-> Do not move or delete this folder after installing, since Task Scheduler points directly to `sync-vault-github.ps1`.
+> [!WARNING]
+> Do not move or delete this folder after installing, because Task Scheduler points directly to `sync-vault-github.ps1`.
 
 ## Uninstall
 ```powershell

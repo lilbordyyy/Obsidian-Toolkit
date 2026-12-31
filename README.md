@@ -14,29 +14,30 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-FF453A?style=flat&amp;labelColor=0D1117" alt="License: MIT"></a>
 </p>
 
-<p><a href="#quick-start">Quick Start</a> · <a href="#spec">Tools</a> · <a href="#faq">FAQ</a> · <a href="https://github.com/lilbordyyy/Obsidian-Toolkit/releases">Releases</a></p>
+<p><a href="#quick-start">Quick Start</a> · <a href="#highlights">Highlights</a> · <a href="#faq">FAQ</a> · <a href="https://github.com/lilbordyyy/Obsidian-Toolkit/releases">Releases</a></p>
 
 </div>
 
-User-scoped PowerShell tools for Windows 10 and 11. Tested on both Windows PowerShell 5.1 and PowerShell 7+. No extra Obsidian plugins required.
+User-scoped PowerShell tools that help you convert files to Markdown, back up your Obsidian vault to GitHub, and check vault health on Windows 10 and 11. Tested on Windows PowerShell 5.1 and PowerShell 7+, with no extra Obsidian plugins required.
 
+## Highlights
 
-## Spec
+| Tool | What it does | Status |
+| :--- | :--- | :--- |
+| [`Start-Setup.cmd`](Start-Setup.cmd) / [`setup.ps1`](setup.ps1) | Gives you a double-click menu for vault discovery, live status, manual sync, logs, and guided Git setup. Option 1 sets conversion output and formats, option 5 saves a checklist report, and option 9 manages the optional `otw` command. | ![Verified](https://img.shields.io/badge/status-verified-30D158?style=flat&labelColor=0D1117) |
+| [`obsidian-tools.ps1`](obsidian-tools.ps1) | Runs `status`, `check`, `sync`, `convert`, `init`, and config commands (`config`, `config set`, `config reset`, `install-shim`, `uninstall-shim`) from one CLI. | ![Verified](https://img.shields.io/badge/status-verified-30D158?style=flat&labelColor=0D1117) |
+| [`lib/`](lib/) | Shared PowerShell helpers used by the toolkit scripts. | ![Verified](https://img.shields.io/badge/status-verified-30D158?style=flat&labelColor=0D1117) |
+| [`markitdown-explorer/`](markitdown-explorer/) | Adds a right-click File Explorer option so you can convert `.pdf`, `.docx`, `.pptx`, and `.xlsx` files to Markdown with [MarkItDown](https://github.com/microsoft/markitdown). | ![Verified](https://img.shields.io/badge/status-verified-30D158?style=flat&labelColor=0D1117) |
+| [`obsidian-github-sync/`](obsidian-github-sync/) | Backs up your vault to GitHub every hour with Task Scheduler. It checks staged files for oversized content and common secrets, supports fast-forward, rebase, and conflict-copy sync, and logs sync health. | ![Verified](https://img.shields.io/badge/status-verified-30D158?style=flat&labelColor=0D1117) |
+| [`vault-health-check/`](vault-health-check/) | Checks your links, frontmatter, attachments, large files, and Git status. Its repair script previews edits first, moves unused attachments to `.trash`, and backs up every applied change. | ![Verified](https://img.shields.io/badge/status-verified-30D158?style=flat&labelColor=0D1117) |
 
-| Tool | What it does |
-| :--- | :--- |
-| [`Start-Setup.cmd`](Start-Setup.cmd) / [`setup.ps1`](setup.ps1) | Double-click launcher and menu with vault discovery, live status, manual sync, log viewing, and guided Git setup. Option 1 configures conversion output and formats; option 5 saves a checklist report; option 9 manages the optional `otw` command. |
-| [`obsidian-tools.ps1`](obsidian-tools.ps1) | Unified CLI for `status`, `check`, `sync`, `convert`, `init`, and user configuration (`config`, `config set`, `config reset`, `install-shim`, `uninstall-shim`). |
-| [`lib/`](lib/) | Shared PowerShell helpers used by the toolkit scripts. |
-| [`markitdown-explorer/`](markitdown-explorer/) | Adds a right-click File Explorer option to convert `.pdf`, `.docx`, `.pptx`, and `.xlsx` files to Markdown using [MarkItDown](https://github.com/microsoft/markitdown). |
-| [`obsidian-github-sync/`](obsidian-github-sync/) | Backs up your vault to GitHub every hour via Task Scheduler. Checks staged files for oversized content and common secrets, supports fast-forward, rebase, and conflict-copy sync, and records sync health. |
-| [`vault-health-check/`](vault-health-check/) | Checks vault links, frontmatter, attachments, large files, and Git status. The repair script previews changes first, moves unused attachments to `.trash`, and backs up applied edits. |
-
-Each folder also has its own `README.md` if you want to run a script directly.
+> [!TIP]
+> Each tool folder also has its own `README.md` if you want to run a single script directly without the setup menu.
 
 ## Quick Start
 
-Extract this folder into a **permanent location** (for example `C:\Tools\Obsidian-Toolkit`) before running setup. Do not leave it in `Downloads`, because Explorer and Task Scheduler point directly to the scripts inside it.
+> [!WARNING]
+> Extract this folder into a **permanent location** (for example `C:\Tools\Obsidian-Toolkit`) before you run setup. Do not leave it in `Downloads`, because File Explorer and Task Scheduler point directly to the scripts inside it.
 
 1. Open [Releases](https://github.com/lilbordyyy/Obsidian-Toolkit/releases) and download **`Obsidian-Toolkit-vX.Y.Z.zip`** under **Assets** (not `Source code (zip)`).
 2. *(Recommended for unsigned downloads)* Right-click the `.zip` -> **Properties** -> check **Unblock** -> **OK**.
@@ -51,9 +52,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\obsidian-tools.ps1 check -
 powershell -NoProfile -ExecutionPolicy Bypass -File .\obsidian-tools.ps1 sync -Vault "C:\Notes\My Vault"
 ```
 
-`-Vault` accepts a discovered vault name or a folder path. When omitted, it reads `defaultVault` from `%LOCALAPPDATA%\ObsidianTools\config.json`. Override the config path with `-ConfigPath` or `OBSIDIAN_TOOLS_CONFIG`.
+`-Vault` takes a discovered vault name or a folder path. When you leave it out, the CLI reads `defaultVault` from `%LOCALAPPDATA%\ObsidianTools\config.json`. You can override that path with `-ConfigPath` or `OBSIDIAN_TOOLS_CONFIG`.
 
-The `otw` PATH command is opt-in. Run `obsidian-tools.ps1 install-shim` to add it under `%LOCALAPPDATA%\ObsidianTools\bin`, or `uninstall-shim` to remove it. Neither needs admin rights.
+The `otw` PATH command is opt-in. Run `obsidian-tools.ps1 install-shim` to add it under `%LOCALAPPDATA%\ObsidianTools\bin`, or `uninstall-shim` to remove it. Neither step needs admin rights.
 
 ## Guides
 
@@ -61,20 +62,30 @@ The `otw` PATH command is opt-in. Run `obsidian-tools.ps1 install-shim` to add i
 <details>
 <summary><strong>FAQ</strong></summary>
 
-**What does this tool do?**
-Adds a right-click converter for PDF/Word/Excel/PowerPoint files to Markdown, backs up your Obsidian vault to GitHub every hour or on demand, and checks your vault for broken links or oversized files.
+**What does this toolkit do?**<br>
+- Adds a right-click converter for PDF, Word, Excel, and PowerPoint files to Markdown.
+- Backs up your Obsidian vault to GitHub every hour or on demand.
+- Checks your vault for broken links, unused attachments, and oversized files.
 
-**Do I need admin rights or coding skills?**
-No. Everything runs under your own Windows account using the `Start-Setup.cmd` menu.
+---
 
-**Why did Windows show a security warning when I opened `Start-Setup.cmd`?**
-The scripts are open source and not digitally signed, so Windows SmartScreen warns on downloaded ZIPs. Right-click the ZIP, open Properties, check Unblock, and extract it first.
+**Do I need admin rights or coding skills?**<br>
+**No.** Everything runs under your own Windows account through the `Start-Setup.cmd` menu.
 
-**Does this upload my private notes anywhere?**
-Only if you turn on the hourly GitHub backup tool, which pushes to your own GitHub repo (make it Private for personal vaults). The other two tools stay 100% on your PC.
+---
 
-**How do I undo or remove it?**
-Open `Start-Setup.cmd` and pick the Uninstall option for each tool, then delete the folder.
+**Why does Windows show a security warning when I open `Start-Setup.cmd`?**<br>
+The scripts are open source and not digitally signed, so Windows SmartScreen warns on downloaded ZIPs. Right-click the ZIP, open **Properties**, check **Unblock**, and extract it first.
+
+---
+
+**Does this upload my private notes anywhere?**<br>
+**No**, unless you turn on the hourly GitHub backup tool. That tool pushes only to your own GitHub repo (make it Private for personal vaults), and the other tools stay 100% on your PC.
+
+---
+
+**How do I undo or remove it?**<br>
+Open `Start-Setup.cmd`, pick the **Uninstall** option for each tool you enabled, and delete the folder.
 
 </details>
 

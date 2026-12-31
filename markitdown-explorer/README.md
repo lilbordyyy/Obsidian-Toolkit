@@ -25,11 +25,11 @@ powershell -ExecutionPolicy Bypass -File .\install-context-menu.ps1 -AutoInstall
 
 ### Obsidian Inbox, Frontmatter & Extra Formats
 Configure default options at install time (saved directly in your `HKCU:` command string, with no extra config files):
-- `-OutputDir "C:\Users\You\MyVault\Inbox"` — route converted `.md` files straight into an Obsidian vault inbox folder
-- `-Frontmatter` — prepend escaped YAML frontmatter (`title`, `source`, `converted`, `tags`)
-- `-IncludeExtraFormats` — also register `.epub`, `.html`, `.htm`, and `.csv` (built into core `markitdown` with no extra Python packages)
-- `-Recursive` — include subfolders when using the folder right-click menu
-- `-WhatIf` — preview all `HKCU:` registry changes without writing anything
+- `-OutputDir "C:\Users\You\MyVault\Inbox"`: route converted `.md` files straight into an Obsidian vault inbox folder
+- `-Frontmatter`: prepend escaped YAML frontmatter (`title`, `source`, `converted`, `tags`)
+- `-IncludeExtraFormats`: also register `.epub`, `.html`, `.htm`, and `.csv` (built into core `markitdown` with no extra Python packages)
+- `-Recursive`: include subfolders when using the folder right-click menu
+- `-WhatIf`: preview all `HKCU:` registry changes without writing anything
 
 Example Obsidian inbox install:
 ```powershell
@@ -37,7 +37,8 @@ cd markitdown-explorer
 powershell -ExecutionPolicy Bypass -File .\install-context-menu.ps1 -OutputDir "C:\Users\You\MyVault\Inbox" -Frontmatter -IncludeExtraFormats -Recursive
 ```
 
-> Do not move or delete this folder after installing, since Explorer points directly to `convert-to-markdown.ps1`.
+> [!WARNING]
+> Do not move or delete this folder after installing, because File Explorer points directly to `convert-to-markdown.ps1`.
 
 ## Usage
 ### File Explorer
