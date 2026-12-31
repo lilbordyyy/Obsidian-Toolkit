@@ -36,15 +36,20 @@ User-scoped PowerShell tools that help you convert files to Markdown, back up yo
 
 ## Quick Start
 
-> [!WARNING]
-> Extract this folder into a **permanent location** (for example `C:\Tools\Obsidian-Toolkit`) before you run setup. Do not leave it in `Downloads`, because File Explorer and Task Scheduler point directly to the scripts inside it.
+1. Open [Releases](https://github.com/lilbordyyy/Obsidian-Toolkit/releases) and download **`Obsidian-Toolkit-vX.Y.Z-Setup.exe`** under **Assets**.
+2. Run the installer. It installs under `%LOCALAPPDATA%\Programs\Obsidian-Toolkit` with no admin rights, adds a **Start Menu** shortcut, and opens the setup menu when finished.
+3. Uninstall anytime from **Windows Settings -> Installed apps** (automatically removes the Explorer menu, hourly sync task, and `otw` shim).
 
-1. Open [Releases](https://github.com/lilbordyyy/Obsidian-Toolkit/releases) and download **`Obsidian-Toolkit-vX.Y.Z.zip`** under **Assets** (not `Source code (zip)`).
-2. *(Recommended for unsigned downloads)* Right-click the `.zip` -> **Properties** -> check **Unblock** -> **OK**.
-3. Right-click the `.zip` -> **Extract All...** into `C:\Tools` (creates `C:\Tools\Obsidian-Toolkit`).
-4. Double-click **`Start-Setup.cmd`** to open the menu. If SmartScreen shows **"Windows protected your PC"**, click **More info** -> **Run anyway**.
+> [!NOTE]
+> The installer is open source and not digitally signed. If Windows SmartScreen warns you, click **More info** -> **Run anyway**.
 
-### Command Line
+### Portable ZIP & Command Line
+
+If you prefer a portable folder instead of the installer:
+
+1. Download **`Obsidian-Toolkit-vX.Y.Z.zip`** from [Releases](https://github.com/lilbordyyy/Obsidian-Toolkit/releases) (not `Source code (zip)`).
+2. Right-click the `.zip` -> **Properties** -> check **Unblock** -> **OK**.
+3. Extract into a **permanent location** (for example `C:\Tools\Obsidian-Toolkit`, not `Downloads`), then double-click **`Start-Setup.cmd`**.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\obsidian-tools.ps1 status
@@ -74,8 +79,8 @@ The `otw` PATH command is opt-in. Run `obsidian-tools.ps1 install-shim` to add i
 
 ---
 
-**Why does Windows show a security warning when I open `Start-Setup.cmd`?**<br>
-The scripts are open source and not digitally signed, so Windows SmartScreen warns on downloaded ZIPs. Right-click the ZIP, open **Properties**, check **Unblock**, and extract it first.
+**Why does Windows show a security warning?**<br>
+The installer `.exe` and scripts are open source and not digitally signed, so Windows SmartScreen may warn you. Click **More info** -> **Run anyway** for the installer, or right-click a downloaded ZIP -> **Properties** -> **Unblock** before extracting.
 
 ---
 
@@ -85,7 +90,7 @@ The scripts are open source and not digitally signed, so Windows SmartScreen war
 ---
 
 **How do I undo or remove it?**<br>
-Open `Start-Setup.cmd`, pick the **Uninstall** option for each tool you enabled, and delete the folder.
+Open **Windows Settings -> Installed apps** and uninstall **Obsidian Toolkit**. If you used the portable ZIP, open `Start-Setup.cmd`, pick the **Uninstall** option for each tool you enabled, and delete the folder.
 
 </details>
 

@@ -111,3 +111,61 @@ jobs:
       - name: Run automated tests (Windows PowerShell 5.1)
         shell: powershell
         run: ./tests/Run-Tests.ps1
+
+  installer:
+    permissions:
+      contents: read
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Compile Inno Setup installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc -and (Test-Path -LiteralPath 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe')) {
+            $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          }
+          if (-not $iscc) {
+            Write-Host 'Inno Setup not preinstalled; installing via Chocolatey...'
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "choco install innosetup failed with exit code $LASTEXITCODE"
+            }
+            $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+            if (-not $iscc -and (Test-Path -LiteralPath 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe')) {
+              $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+            }
+          }
+          if (-not $iscc) {
+            throw 'ISCC.exe not found after installation attempt.'
+          }
+
+          $outDir = Join-Path $env:RUNNER_TEMP 'installer-out'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          & $iscc '/DMyAppVersion=0.0.0-ci' "/DMyOutputDir=$outDir" '/DMyOutputBaseFilename=Obsidian-Toolkit-ci-Setup' 'installer\obsidian-toolkit.iss'
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC failed with exit code $LASTEXITCODE"
+          }
+
+          $exePath = Join-Path $outDir 'Obsidian-Toolkit-ci-Setup.exe'
+          if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+            throw "Expected installer not found: $exePath"
+          }
+          $size = (Get-Item -LiteralPath $exePath).Length
+          $hash = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash
+          Write-Host "Built Obsidian-Toolkit-ci-Setup.exe ($size bytes, SHA256: $hash)"
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Obsidian-Toolkit-Setup
+          path: ${{ runner.temp }}/installer-out/*.exe
+          if-no-files-found: error
+          retention-days: 7
