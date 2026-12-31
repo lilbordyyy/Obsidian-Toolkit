@@ -7,10 +7,11 @@
 </picture>
 
 <p>
-  <a href="https://github.com/lilbordyyy/Obsidian-Toolkit/releases"><img src="https://img.shields.io/github/v/release/lilbordyyy/Obsidian-Toolkit?style=flat&amp;label=release&amp;labelColor=0D1117&amp;color=FFC799" alt="Latest release"></a>
+  <a href="https://github.com/lilbordyyy/Obsidian-Toolkit/releases"><img src="https://img.shields.io/github/v/release/lilbordyyy/Obsidian-Toolkit?style=flat&amp;label=Release&amp;labelColor=0D1117&amp;color=F5C451" alt="Latest release"></a>
   <a href="https://github.com/lilbordyyy/Obsidian-Toolkit/actions/workflows/ps-syntax.yml"><img src="https://img.shields.io/github/actions/workflow/status/lilbordyyy/Obsidian-Toolkit/ps-syntax.yml?branch=main&amp;style=flat&amp;label=CI&amp;labelColor=0D1117&amp;color=30D158" alt="CI status"></a>
-  <a href="https://github.com/lilbordyyy/Obsidian-Toolkit/releases"><img src="https://img.shields.io/github/downloads/lilbordyyy/Obsidian-Toolkit/total?style=flat&amp;label=downloads&amp;labelColor=0D1117&amp;color=409CFF" alt="Downloads"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-30363D?style=flat&amp;labelColor=0D1117" alt="License: MIT"></a>
+  <a href="https://github.com/lilbordyyy/Obsidian-Toolkit/security/code-scanning"><img src="https://github.com/lilbordyyy/Obsidian-Toolkit/actions/workflows/github-code-scanning/codeql/badge.svg" alt="CodeQL status"></a>
+  <a href="https://github.com/lilbordyyy/Obsidian-Toolkit/releases"><img src="https://img.shields.io/github/downloads/lilbordyyy/Obsidian-Toolkit/total?style=flat&amp;label=Downloads&amp;labelColor=0D1117&amp;color=409CFF" alt="Downloads"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-FF453A?style=flat&amp;labelColor=0D1117" alt="License: MIT"></a>
 </p>
 
 <p><a href="#quick-start">Quick Start</a> · <a href="#spec">Tools</a> · <a href="#faq">FAQ</a> · <a href="https://github.com/lilbordyyy/Obsidian-Toolkit/releases">Releases</a></p>
