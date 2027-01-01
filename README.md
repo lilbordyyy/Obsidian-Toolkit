@@ -136,12 +136,10 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1
 
 ## Contributing
 
-Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) and browse [open good first issues](https://github.com/lilbordyyy/Obsidian-Toolkit/issues?q=is%3Aopen+label%3A%22good+first+issue%22):
+We welcome **substantive contributions only** (real features, bug fixes, and benchmarks — no drive-by micro-edits or minor test PRs). See [CONTRIBUTING.md](CONTRIBUTING.md) and browse [open `help wanted` issues](https://github.com/lilbordyyy/Obsidian-Toolkit/issues?q=is%3Aopen+label%3A%22help+wanted%22):
 
-- **Add vault path spaces edge-case tests** ([#102](https://github.com/lilbordyyy/Obsidian-Toolkit/issues/102)) — `good first issue`
-- **PowerShell 5.1 & 7+ compatibility** — catch syntax or behavior differences via `tests/Run-Tests.ps1`
-- **MarkItDown context menu polish** — improve error handling or supported file-type notes
-- **Docs & troubleshooting** — clarify setup, uninstall, or vault-health check output
+- **PowerShell 5.1 & 7+ compatibility fixes** — resolve real cross-version bugs verified by `tests/Run-Tests.ps1`
+- **MarkItDown context menu features** — add new format support or improve error handling for real workflows
 
 ---
 
