@@ -14,6 +14,7 @@ Instructions for Google Antigravity, GitHub Copilot, and other automated coding 
 - `obsidian-github-sync/` — hourly GitHub vault sync script and scheduled task installers
 - `vault-health-check/` — read-only vault health checker and dry-run-first `Repair-VaultHealth.ps1`
 - `tests/Run-Tests.ps1` — automated test suite
+- `installer/obsidian-toolkit.iss` — user-scoped Inno Setup Windows installer script
 - `setup.ps1`, `Start-Setup.cmd` — user-scoped interactive installer
 
 ## Guardrails

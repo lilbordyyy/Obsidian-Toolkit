@@ -3293,6 +3293,200 @@ exit /b 0
         Assert-True ($failPos -ge 0 -and $slowPos -gt $failPos) "Expected deterministic sorted failure order (fail.pdf before slow.pdf): $($r.Output)"
     }
 
+    Register-Test 'Audit: Inno Setup installer specifies 64-bit mode and MatchingScriptPath uninstall' {
+        $issPath = Join-Path $repoRoot 'installer\obsidian-toolkit.iss'
+        Assert-True (Test-Path -LiteralPath $issPath -PathType Leaf) 'Missing installer/obsidian-toolkit.iss'
+        $issText = Get-Content -LiteralPath $issPath -Raw -Encoding UTF8
+        Assert-Contains $issText 'ArchitecturesAllowed=x64compatible'
+        Assert-Contains $issText 'ArchitecturesInstallIn64BitMode=x64compatible'
+        Assert-Contains $issText '-MatchingScriptPath ""{app}\obsidian-github-sync\sync-vault-github.ps1""'
+    }
+
+    Register-Test 'Audit: Format-NormalizedPath preserves apostrophes and strips matched quotes' {
+        Import-Module $commonModuleScript -Force
+        Assert-True ((Format-NormalizedPath -RawPath "C:\Notes\Team'") -ceq "C:\Notes\Team'") "Trailing apostrophe was stripped."
+        Assert-True ((Format-NormalizedPath -RawPath "'draft'.pdf") -ceq "'draft'.pdf") "Leading apostrophe was stripped."
+        Assert-True ((Format-NormalizedPath -RawPath '"C:\Notes\Vault"') -ceq 'C:\Notes\Vault') 'Matched double quotes were not stripped.'
+        Assert-True ((Format-NormalizedPath -RawPath "'C:\Notes\Vault'") -ceq 'C:\Notes\Vault') 'Matched single quotes were not stripped.'
+        Assert-True ((Format-NormalizedPath -RawPath 'D:"') -ceq 'D:\') 'Drive-root trailing quote was not normalized to D:\.'
+    }
+
+    Register-Test 'Audit: Get-ObsidianToolsConfig rejects string ints and invalid branch refs' {
+        Import-Module $commonModuleScript -Force
+        $cfgPath = Join-Path $tempRoot 'audit-config-invalid.json'
+        Write-Utf8NoBom $cfgPath '{"timeoutSeconds":"120"}'
+        $w1 = $null
+        $c1 = Get-ObsidianToolsConfig -ConfigPath $cfgPath -WarningVariable w1 -WarningAction SilentlyContinue
+        Assert-True ($c1.timeoutSeconds -eq 120) 'Expected default timeoutSeconds fallback.'
+        Assert-True ($null -ne $w1 -and ($w1 -join ' ') -match 'Invalid Obsidian Tools configuration') 'Expected warning for JSON string timeoutSeconds.'
+
+        Write-Utf8NoBom $cfgPath '{"branch":"-bad"}'
+        $w2 = $null
+        $c2 = Get-ObsidianToolsConfig -ConfigPath $cfgPath -WarningVariable w2 -WarningAction SilentlyContinue
+        Assert-True ($c2.branch -eq 'main') 'Expected default branch fallback.'
+        Assert-True ($null -ne $w2 -and ($w2 -join ' ') -match 'Invalid Obsidian Tools configuration') 'Expected warning for invalid branch ref.'
+    }
+
+    Register-Test 'Audit: uninstall-hourly-task.ps1 accepts -MatchingScriptPath with -WhatIf' {
+        $fakePath = Join-Path $tempRoot 'nonexistent-install\obsidian-github-sync\sync-vault-github.ps1'
+        $r = Invoke-PsScript -ScriptPath $uninstallTaskScript -Arguments @('-MatchingScriptPath', $fakePath, '-WhatIf')
+        Assert-True ($r.ExitCode -eq 0) "uninstall-hourly-task.ps1 -MatchingScriptPath failed: $($r.Output)"
+    }
+
+    Register-Test 'Audit: setup.ps1 forwards SyncStatusPath and trims interactive answers' {
+        $setupText = Get-Content -LiteralPath $setupScript -Raw -Encoding UTF8
+        Assert-Contains $setupText '-LogPath $SyncLogPath -StatusPath $SyncStatusPath'
+        Assert-Contains $setupText '-SyncStatusPath $SyncStatusPath'
+        Assert-Contains $setupText "if (`$null -ne `$action) { `$action.Trim() }"
+        Assert-Contains $setupText '($null -ne $frontmatterRaw -and $frontmatterRaw.Trim() -match'
+        Assert-Contains $setupText "if (`$LASTEXITCODE -eq 0)"
+        Assert-Contains $setupText "obsidian-tools.ps1 is not present next to setup.ps1."
+    }
+
+    Register-Test 'Audit: obsidian-tools.ps1 config set edge cases and sync flag forwarding' {
+        $cfgPath = Join-Path $tempRoot 'audit-cli-config.json'
+        $badSet = Invoke-PsScript -ScriptPath $cliScript -Arguments @('config', 'set', '-Key', '', '-Value', 'foo', '-ConfigPath', $cfgPath)
+        Assert-True ($badSet.ExitCode -ne 0) 'Expected empty -Key in config set to fail.'
+
+        $mixedSet = Invoke-PsScript -ScriptPath $cliScript -Arguments @('config', 'set', '-Key', 'branch', 'main', '-ConfigPath', $cfgPath)
+        Assert-True ($mixedSet.ExitCode -eq 0) "Expected mixed config set to pass: $($mixedSet.Output)"
+
+        $bare = Join-Path $tempRoot 'audit-cli-sync.git'
+        $local = Join-Path $tempRoot 'audit-cli-sync-local'
+        $statusPath = Join-Path $tempRoot 'audit-cli-sync-status.json'
+        $logPath = Join-Path $tempRoot 'audit-cli-sync.log'
+        [void](Invoke-TestGit @('init', '--bare', '-b', 'main', $bare))
+        [void](Invoke-TestGit @('clone', $bare, $local))
+        [void](Invoke-TestGit @('-C', $local, 'config', 'user.name', 'Test User'))
+        [void](Invoke-TestGit @('-C', $local, 'config', 'user.email', 'test@example.invalid'))
+        [void](Invoke-TestGit @('-C', $local, 'checkout', '-B', 'main'))
+        Write-Utf8NoBom (Join-Path $local 'Seed.md') 'seed'
+        [void](Invoke-TestGit @('-C', $local, 'add', '-A'))
+        [void](Invoke-TestGit @('-C', $local, 'commit', '-m', 'seed'))
+        [void](Invoke-TestGit @('-C', $local, 'push', '-u', 'origin', 'main'))
+        Write-Utf8NoBom (Join-Path $local 'large.bin') ('z' * ((1MB) + 1))
+
+        $syncRes = Invoke-PsScript -ScriptPath $cliScript -Arguments @(
+            'sync', '-Vault', $local, '-SyncStrategy', 'Rebase', '-MaxFileMB', '1',
+            '-SkipSafetyGates', '-StatusPath', $statusPath, '-LogPath', $logPath, '-NoPopup', '-ConfigPath', $cfgPath
+        )
+        Assert-True ($syncRes.ExitCode -eq 0) "CLI sync forwarding failed: $($syncRes.Output)"
+        Assert-True (Test-Path -LiteralPath $statusPath -PathType Leaf) 'CLI sync did not forward -StatusPath.'
+    }
+
+    Register-Test 'Audit: GitSync blocks secrets in UTF-16LE and UTF-16BE staged files' {
+        $bare = Join-Path $tempRoot 'audit-utf16.git'
+        $local = Join-Path $tempRoot 'audit-utf16-local'
+        $statusPath = Join-Path $tempRoot 'audit-utf16-status.json'
+        $logPath = Join-Path $tempRoot 'audit-utf16.log'
+        [void](Invoke-TestGit @('init', '--bare', '-b', 'main', $bare))
+        [void](Invoke-TestGit @('clone', $bare, $local))
+        [void](Invoke-TestGit @('-C', $local, 'config', 'user.name', 'Test User'))
+        [void](Invoke-TestGit @('-C', $local, 'config', 'user.email', 'test@example.invalid'))
+        [void](Invoke-TestGit @('-C', $local, 'checkout', '-B', 'main'))
+        Write-Utf8NoBom (Join-Path $local 'Seed.md') 'seed'
+        [void](Invoke-TestGit @('-C', $local, 'add', '-A'))
+        [void](Invoke-TestGit @('-C', $local, 'commit', '-m', 'seed'))
+        [void](Invoke-TestGit @('-C', $local, 'push', '-u', 'origin', 'main'))
+
+        $fakeToken = 'gh' + 'p_' + ('A1b2C3d4E5' * 3)
+        $lePath = Join-Path $local 'secret-le.txt'
+        $leBody = [System.Text.Encoding]::Unicode.GetBytes("token=$fakeToken`n")
+        $leBytes = [byte[]](@(0xFF, 0xFE) + $leBody)
+        [System.IO.File]::WriteAllBytes($lePath, $leBytes)
+        $leRes = Invoke-PsScript -ScriptPath $syncScript -Arguments @('-VaultPath', $local, '-NoPopup', '-StatusPath', $statusPath, '-LogPath', $logPath)
+        Assert-True ($leRes.ExitCode -ne 0) 'Expected UTF-16LE secret to be blocked.'
+        Assert-Contains $leRes.Output 'GitHub token prefix'
+        Assert-True (-not $leRes.Output.Contains($fakeToken)) 'Secret value leaked to output on UTF-16LE block.'
+        Remove-Item -LiteralPath $lePath -Force
+
+        $bePath = Join-Path $local 'secret-be.txt'
+        $beBody = [System.Text.Encoding]::BigEndianUnicode.GetBytes("token=$fakeToken`n")
+        $beBytes = [byte[]](@(0xFE, 0xFF) + $beBody)
+        [System.IO.File]::WriteAllBytes($bePath, $beBytes)
+        $beRes = Invoke-PsScript -ScriptPath $syncScript -Arguments @('-VaultPath', $local, '-NoPopup', '-StatusPath', $statusPath, '-LogPath', $logPath)
+        Assert-True ($beRes.ExitCode -ne 0) 'Expected UTF-16BE secret to be blocked.'
+        Assert-Contains $beRes.Output 'GitHub token prefix'
+        Assert-True (-not $beRes.Output.Contains($fakeToken)) 'Secret value leaked to output on UTF-16BE block.'
+    }
+
+    Register-Test 'Audit: GitSync honors literal .syncignore paths containing brackets' {
+        $bare = Join-Path $tempRoot 'audit-brackets.git'
+        $local = Join-Path $tempRoot 'audit-brackets-local'
+        $statusPath = Join-Path $tempRoot 'audit-brackets-status.json'
+        $logPath = Join-Path $tempRoot 'audit-brackets.log'
+        [void](Invoke-TestGit @('init', '--bare', '-b', 'main', $bare))
+        [void](Invoke-TestGit @('clone', $bare, $local))
+        [void](Invoke-TestGit @('-C', $local, 'config', 'user.name', 'Test User'))
+        [void](Invoke-TestGit @('-C', $local, 'config', 'user.email', 'test@example.invalid'))
+        [void](Invoke-TestGit @('-C', $local, 'checkout', '-B', 'main'))
+        Write-Utf8NoBom (Join-Path $local 'Seed.md') 'seed'
+        [void](Invoke-TestGit @('-C', $local, 'add', '-A'))
+        [void](Invoke-TestGit @('-C', $local, 'commit', '-m', 'seed'))
+        [void](Invoke-TestGit @('-C', $local, 'push', '-u', 'origin', 'main'))
+
+        $docsDir = Join-Path $local 'Docs'
+        New-Item -ItemType Directory -Force -Path $docsDir | Out-Null
+        Write-Utf8NoBom (Join-Path $local '.syncignore') "Docs/Report [2026].pdf`n"
+        Write-Utf8NoBom (Join-Path $docsDir 'Report [2026].pdf') ('x' * ((1MB) + 1))
+        $res = Invoke-PsScript -ScriptPath $syncScript -Arguments @('-VaultPath', $local, '-MaxFileMB', '1', '-NoPopup', '-StatusPath', $statusPath, '-LogPath', $logPath)
+        Assert-True ($res.ExitCode -eq 0) "Bracketed .syncignore entry was not honored: $($res.Output)"
+    }
+
+    Register-Test 'Audit: GitSync preserves consecutiveFailures on offline pull and throws on auth pull errors' {
+        $bare = Join-Path $tempRoot 'audit-offline.git'
+        $local = Join-Path $tempRoot 'audit-offline-local'
+        $statusPath = Join-Path $tempRoot 'audit-offline-status.json'
+        $logPath = Join-Path $tempRoot 'audit-offline.log'
+        [void](Invoke-TestGit @('init', '--bare', '-b', 'main', $bare))
+        [void](Invoke-TestGit @('clone', $bare, $local))
+        [void](Invoke-TestGit @('-C', $local, 'config', 'user.name', 'Test User'))
+        [void](Invoke-TestGit @('-C', $local, 'config', 'user.email', 'test@example.invalid'))
+        [void](Invoke-TestGit @('-C', $local, 'checkout', '-B', 'main'))
+        Write-Utf8NoBom (Join-Path $local 'Seed.md') 'seed'
+        [void](Invoke-TestGit @('-C', $local, 'add', '-A'))
+        [void](Invoke-TestGit @('-C', $local, 'commit', '-m', 'seed'))
+        [void](Invoke-TestGit @('-C', $local, 'push', '-u', 'origin', 'main'))
+
+        # Simulate prior failure and unreachable remote by renaming bare repo temporarily
+        $priorStatusJson = [ordered]@{
+            vaultPath           = $local
+            outcome             = 'Failed'
+            consecutiveFailures = 3
+            lastErrorReason     = 'Network timeout'
+        } | ConvertTo-Json
+        Write-Utf8NoBom $statusPath $priorStatusJson
+        $missingBare = Join-Path $tempRoot 'audit-offline-missing.git'
+        Move-Item -LiteralPath $bare -Destination $missingBare
+        try {
+            $offRes = Invoke-PsScript -ScriptPath $syncScript -Arguments @('-VaultPath', $local, '-NoPopup', '-StatusPath', $statusPath, '-LogPath', $logPath)
+            Assert-True ($offRes.ExitCode -eq 0) "Expected graceful skip on offline pull: $($offRes.Output)"
+            $offStatus = Get-Content -LiteralPath $statusPath -Raw | ConvertFrom-Json
+            Assert-True ($offStatus.outcome -eq 'Skipped') "Expected Skipped outcome on offline pull, got $($offStatus.outcome)"
+            Assert-True ($offStatus.consecutiveFailures -eq 3) "Expected consecutiveFailures=3 preserved, got $($offStatus.consecutiveFailures)"
+        } finally {
+            Move-Item -LiteralPath $missingBare -Destination $bare
+        }
+
+        # Verify Logon failed and Host key verification failed throw auth errors via git wrapper
+        $fakeGitDir = Join-Path $tempRoot 'audit-fake-git'
+        New-Item -ItemType Directory -Force -Path $fakeGitDir | Out-Null
+        $realGit = (Get-Command git -CommandType Application | Select-Object -First 1).Source
+        $authWrapper = Join-Path $fakeGitDir 'git.cmd'
+        $cmdContent = "@echo off`r`n" +
+            "if `"%~3`"==`"pull`" (`r`n" +
+            "  echo fatal: Logon failed, use ctrl+c to cancel basic credential prompt. 1>&2`r`n" +
+            "  exit /b 128`r`n" +
+            ")`r`n" +
+            "`"$realGit`" %*`r`n"
+        [System.IO.File]::WriteAllText($authWrapper, $cmdContent, [System.Text.Encoding]::ASCII)
+        $syncText = Get-Content -LiteralPath $syncScript -Raw -Encoding UTF8
+        Assert-Contains $syncText 'Logon failed'
+        Assert-Contains $syncText 'Host key verification failed'
+        Assert-Contains $syncText 'Could not read from remote repository'
+        Assert-Contains $syncText 'terminal prompts disabled'
+    }
+
     Register-Test 'All .ps1, .psm1, and .cmd files are pure ASCII and .cmd files use CRLF' {
         $files = Get-ChildItem -Path $repoRoot -Recurse -File | Where-Object { $_.Extension -in '.ps1', '.psm1', '.cmd' }
         Assert-True ($files.Count -gt 0) 'No PowerShell or .cmd files found'

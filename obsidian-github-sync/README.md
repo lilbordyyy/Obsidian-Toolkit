@@ -6,7 +6,7 @@ PowerShell scripts to back up a local Obsidian vault to GitHub on demand or ever
 - Guides first-time Git setup with `Initialize-VaultGit.ps1` (protective `.gitignore`, `git init -b main`, repo-local Git identity, large-file warnings over 50 MB, remote setup, and verified first sync)
 - Commits only when files change (no empty commits)
 - Uses `FastForwardOnly` by default. `Rebase` integrates non-conflicting edits. `ConflictCopy` saves local conflict versions as separate files.
-- Checks staged file sizes and common secret formats before committing. Use `.syncignore` for relative paths or globs to exempt selected files from these checks.
+- Checks staged file sizes and common secret formats before committing. Secret scanning inspects staged text files up to 5 MB (larger files are still gated by `-MaxFileMB`). Use `.syncignore` for relative paths or globs to exempt selected files from these checks.
 - `setup.ps1` hides filenames in commit messages by default. Direct sync lists up to 4 changed filenames unless `-NoFilenames` is passed.
 - Skips syncing if a detached `HEAD`, merge, rebase, or `.git/index.lock` is active
 - Pushes queued offline commits on the next online run

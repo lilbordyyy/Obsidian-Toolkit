@@ -203,6 +203,7 @@ while ($true) {
                         Write-Host "[$($index + 1)] $($discoveredVaults[$index].Name) ($($discoveredVaults[$index].Path))"
                     }
                     $inboxSelection = Read-Host 'Select an output inbox number, or press Enter to save beside each source file'
+                    $inboxSelection = if ($null -ne $inboxSelection) { $inboxSelection.Trim() } else { '' }
                     if ($inboxSelection -match '^[0-9]+$') {
                         $inboxNumber = [int]$inboxSelection
                         if ($inboxNumber -gt 0 -and $inboxNumber -le $discoveredVaults.Count) {
@@ -214,9 +215,12 @@ while ($true) {
                         throw 'Enter a listed output inbox number or press Enter to skip.'
                     }
                 }
-                $frontmatter = (Read-Host 'Add YAML frontmatter to converted notes? (y/N)') -match '^(?i:y|yes)$'
-                $includeExtra = (Read-Host 'Include EPUB, HTML, and CSV formats? (y/N)') -match '^(?i:y|yes)$'
-                $recursive = (Read-Host 'Convert files in subfolders too? (y/N)') -match '^(?i:y|yes)$'
+                $frontmatterRaw = Read-Host 'Add YAML frontmatter to converted notes? (y/N)'
+                $frontmatter = ($null -ne $frontmatterRaw -and $frontmatterRaw.Trim() -match '^(?i:y|yes)$')
+                $includeExtraRaw = Read-Host 'Include EPUB, HTML, and CSV formats? (y/N)'
+                $includeExtra = ($null -ne $includeExtraRaw -and $includeExtraRaw.Trim() -match '^(?i:y|yes)$')
+                $recursiveRaw = Read-Host 'Convert files in subfolders too? (y/N)'
+                $recursive = ($null -ne $recursiveRaw -and $recursiveRaw.Trim() -match '^(?i:y|yes)$')
                 $installArguments = @{}
                 if ($outputDir) { $installArguments.OutputDir = $outputDir }
                 if ($frontmatter) { $installArguments.Frontmatter = $true }
@@ -261,7 +265,7 @@ while ($true) {
                     }
                     $answer = Read-Host 'This vault lacks a Git repository or the selected remote. Run the Git setup wizard now? (Y/n)'
                     if (-not ($answer -and $answer.Trim() -match '^[Nn]')) {
-                        & $initializeScript -VaultPath $vaultPath -Branch $branch -Remote $remote -NoFilenames:$noFilenames -LogPath $SyncLogPath
+                        & $initializeScript -VaultPath $vaultPath -Branch $branch -Remote $remote -NoFilenames:$noFilenames -LogPath $SyncLogPath -StatusPath $SyncStatusPath
                         $setupState = Test-VaultGitSetup -Path $vaultPath -RemoteName $remote
                     }
                     if (-not $setupState.HasGit -or -not $setupState.HasRemote) {
@@ -302,22 +306,24 @@ while ($true) {
                 $scriptPath = Join-Path $PSScriptRoot 'vault-health-check\Test-VaultHealth.ps1'
                 if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { throw 'Vault health checker is not present next to setup.ps1.' }
                 $saveReport = Read-Host 'Save a Markdown checklist report into this vault? (y/N)'
+                $saveReport = if ($null -ne $saveReport) { $saveReport.Trim() } else { '' }
                 $global:LASTEXITCODE = 0
                 if ($saveReport -match '^(?i:y|yes)$') {
                     $reportPath = Join-Path $vaultPath 'Vault Health Report.md'
                     if (Test-Path -LiteralPath $reportPath -PathType Leaf) {
                         $overwriteReport = Read-Host 'Vault Health Report.md already exists. Overwrite it? (y/N)'
+                        $overwriteReport = if ($null -ne $overwriteReport) { $overwriteReport.Trim() } else { '' }
                         if ($overwriteReport -match '^(?i:y|yes)$') {
-                            & $scriptPath -VaultPath $vaultPath -ReportPath $reportPath -Force
+                            & $scriptPath -VaultPath $vaultPath -ReportPath $reportPath -Force -SyncStatusPath $SyncStatusPath
                         } else {
                             Write-Host 'Report export skipped; running check without overwriting.'
-                            & $scriptPath -VaultPath $vaultPath
+                            & $scriptPath -VaultPath $vaultPath -SyncStatusPath $SyncStatusPath
                         }
                     } else {
-                        & $scriptPath -VaultPath $vaultPath -ReportPath $reportPath
+                        & $scriptPath -VaultPath $vaultPath -ReportPath $reportPath -SyncStatusPath $SyncStatusPath
                     }
                 } else {
-                    & $scriptPath -VaultPath $vaultPath
+                    & $scriptPath -VaultPath $vaultPath -SyncStatusPath $SyncStatusPath
                 }
                 if ($LASTEXITCODE -gt 1) {
                     throw "Vault health check failed unexpectedly (exit code $LASTEXITCODE)."
@@ -326,10 +332,15 @@ while ($true) {
                 if ($repairAnswer -and $repairAnswer.Trim() -match '^[Yy]') {
                     $repairScript = Join-Path $PSScriptRoot 'vault-health-check\Repair-VaultHealth.ps1'
                     if (-not (Test-Path -LiteralPath $repairScript -PathType Leaf)) { throw 'Vault repair script is not present next to setup.ps1.' }
+                    $global:LASTEXITCODE = 0
                     & $repairScript -VaultPath $vaultPath
-                    $applyAnswer = Read-Host 'Apply these repairs now (creates a backup ZIP first)? (y/N)'
-                    if ($applyAnswer -and $applyAnswer.Trim() -match '^[Yy]') {
-                        & $repairScript -VaultPath $vaultPath -Apply
+                    if ($LASTEXITCODE -eq 0) {
+                        $applyAnswer = Read-Host 'Apply these repairs now (creates a backup ZIP first)? (y/N)'
+                        if ($applyAnswer -and $applyAnswer.Trim() -match '^[Yy]') {
+                            & $repairScript -VaultPath $vaultPath -Apply
+                        }
+                    } else {
+                        Write-Host "Repair preview failed (exit code $LASTEXITCODE); skipping apply prompt." -ForegroundColor Yellow
                     }
                 }
             }
@@ -373,7 +384,7 @@ while ($true) {
                 if (-not (Test-Path -LiteralPath $vaultPath -PathType Container)) { throw "Vault folder not found: $vaultPath" }
                 $scriptPath = Join-Path $PSScriptRoot 'obsidian-github-sync\sync-vault-github.ps1'
                 if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { throw 'Vault sync script is not present next to setup.ps1.' }
-                & $scriptPath -VaultPath $vaultPath -NoFilenames -LogPath $SyncLogPath
+                & $scriptPath -VaultPath $vaultPath -NoFilenames -LogPath $SyncLogPath -StatusPath $SyncStatusPath
             }
         }
         '7' {
@@ -406,16 +417,19 @@ while ($true) {
                 if (-not (Test-Path -LiteralPath $vaultPath -PathType Container)) { throw "Vault folder not found: $vaultPath" }
                 $scriptPath = Join-Path $PSScriptRoot 'obsidian-github-sync\Initialize-VaultGit.ps1'
                 if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { throw 'Initialize-VaultGit.ps1 is not present next to setup.ps1.' }
-                & $scriptPath -VaultPath $vaultPath -NoFilenames -LogPath $SyncLogPath
+                & $scriptPath -VaultPath $vaultPath -NoFilenames -LogPath $SyncLogPath -StatusPath $SyncStatusPath
             }
         }
         '9' {
             Invoke-Safe {
+                $cliScript = Join-Path $PSScriptRoot 'obsidian-tools.ps1'
+                if (-not (Test-Path -LiteralPath $cliScript -PathType Leaf)) { throw 'obsidian-tools.ps1 is not present next to setup.ps1.' }
                 $action = Read-Host 'Install or remove the optional otw PATH shim? (I/U, 0 to cancel)'
+                $action = if ($null -ne $action) { $action.Trim() } else { '' }
                 if ($action -match '^(?i:i|install)$') {
-                    & (Join-Path $PSScriptRoot 'obsidian-tools.ps1') install-shim
+                    & $cliScript install-shim
                 } elseif ($action -match '^(?i:u|uninstall)$') {
-                    & (Join-Path $PSScriptRoot 'obsidian-tools.ps1') uninstall-shim
+                    & $cliScript uninstall-shim
                 } elseif ($action -ne '0' -and -not [string]::IsNullOrWhiteSpace($action)) {
                     throw 'Enter I to install, U to remove, or 0 to cancel.'
                 }

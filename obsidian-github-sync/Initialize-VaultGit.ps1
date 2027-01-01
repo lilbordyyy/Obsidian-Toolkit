@@ -14,13 +14,17 @@ param(
     [switch]$NoPopup,
     [ValidateRange(0, 1048576)]
     [int]$LargeFileWarnMB = 50,
-    [string]$LogPath = (Join-Path $env:LOCALAPPDATA 'ObsidianVaultGitSync\sync.log')
+    [string]$LogPath = (Join-Path $env:LOCALAPPDATA 'ObsidianVaultGitSync\sync.log'),
+    [string]$StatusPath = ''
 )
 
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot '..\lib\ObsidianTools.Common.psm1') -Force
 if (-not [string]::IsNullOrWhiteSpace($LogPath)) {
     $LogPath = Get-NormalizedLocalPath -Path $LogPath
+}
+if (-not [string]::IsNullOrWhiteSpace($StatusPath)) {
+    $StatusPath = Get-NormalizedLocalPath -Path $StatusPath
 }
 $invCulture = [System.Globalization.CultureInfo]::InvariantCulture
 
@@ -188,11 +192,11 @@ if ([string]::IsNullOrWhiteSpace($UserEmail) -and -not $configuredEmail) {
     throw 'Git user.email is missing. Supply -UserEmail or configure git user.email before running with -NonInteractive.'
 }
 if (-not [string]::IsNullOrWhiteSpace($UserName)) {
-    $nameResult = Invoke-GitCapture -GitExe $git -GitArgs @('-C', $resolvedVault, 'config', '--local', 'user.name', $UserName.Trim())
+    $nameResult = Invoke-GitCapture -GitExe $git -GitArgs @('-C', $resolvedVault, 'config', '--local', '--', 'user.name', $UserName.Trim())
     if ($nameResult.ExitCode -ne 0) { throw "Could not set repo-local user.name: $(($nameResult.Output | Out-String).Trim())" }
 }
 if (-not [string]::IsNullOrWhiteSpace($UserEmail)) {
-    $emailResult = Invoke-GitCapture -GitExe $git -GitArgs @('-C', $resolvedVault, 'config', '--local', 'user.email', $UserEmail.Trim())
+    $emailResult = Invoke-GitCapture -GitExe $git -GitArgs @('-C', $resolvedVault, 'config', '--local', '--', 'user.email', $UserEmail.Trim())
     if ($emailResult.ExitCode -ne 0) { throw "Could not set repo-local user.email: $(($emailResult.Output | Out-String).Trim())" }
 }
 
@@ -336,6 +340,7 @@ if ($SkipInitialSync) {
             Remote    = $Remote
             LogPath   = $LogPath
         }
+        if (-not [string]::IsNullOrWhiteSpace($StatusPath)) { $syncArguments.StatusPath = $StatusPath }
         if ($NoFilenames) { $syncArguments.NoFilenames = $true }
         if ($NoPopup -or $NonInteractive) { $syncArguments.NoPopup = $true }
         & $syncScript @syncArguments

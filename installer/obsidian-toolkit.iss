@@ -18,6 +18,8 @@ AppPublisherURL=https://github.com/lilbordyyy/Obsidian-Toolkit
 AppSupportURL=https://github.com/lilbordyyy/Obsidian-Toolkit/issues
 AppUpdatesURL=https://github.com/lilbordyyy/Obsidian-Toolkit/releases
 PrivilegesRequired=lowest
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
 DefaultDirName={localappdata}\Programs\Obsidian-Toolkit
 DefaultGroupName=Obsidian Toolkit
 DisableProgramGroupPage=yes
@@ -57,5 +59,5 @@ Filename: "{app}\Start-Setup.cmd"; Description: "Launch Obsidian Toolkit setup m
 
 [UninstallRun]
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\markitdown-explorer\uninstall-context-menu.ps1"""; RunOnceId: "UninstallMarkItDownContextMenu"; Flags: runhidden
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\obsidian-github-sync\uninstall-hourly-task.ps1"""; RunOnceId: "UninstallObsidianHourlySync"; Flags: runhidden
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\obsidian-github-sync\uninstall-hourly-task.ps1"" -MatchingScriptPath ""{app}\obsidian-github-sync\sync-vault-github.ps1"""; RunOnceId: "UninstallObsidianHourlySync"; Flags: runhidden
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\obsidian-tools.ps1"" uninstall-shim"; RunOnceId: "UninstallOtwShim"; Flags: runhidden
