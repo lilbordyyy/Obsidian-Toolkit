@@ -180,6 +180,35 @@ function ConvertFrom-JsonCompat {
     }
 }
 
+function ConvertTo-AsciiSafeJson {
+    param(
+        [AllowNull()][object]$InputObject,
+        [int]$Depth = 6
+    )
+    $json = ConvertTo-Json -InputObject $InputObject -Depth $Depth
+    if ([string]::IsNullOrEmpty($json)) { return $json }
+    $hasNonAscii = $false
+    for ($i = 0; $i -lt $json.Length; $i++) {
+        if ([int]$json[$i] -gt 0x7F) {
+            $hasNonAscii = $true
+            break
+        }
+    }
+    if (-not $hasNonAscii) { return $json }
+    $builder = New-Object System.Text.StringBuilder ($json.Length + 32)
+    for ($i = 0; $i -lt $json.Length; $i++) {
+        $ch = $json[$i]
+        $code = [int]$ch
+        if ($code -gt 0x7F) {
+            [void]$builder.Append('\u')
+            [void]$builder.Append($code.ToString('x4', [System.Globalization.CultureInfo]::InvariantCulture))
+        } else {
+            [void]$builder.Append($ch)
+        }
+    }
+    return $builder.ToString()
+}
+
 function Test-JsonText {
     param([AllowNull()][string]$RawText)
     if ([string]::IsNullOrWhiteSpace($RawText)) { return $false }
@@ -591,6 +620,7 @@ Export-ModuleMember -Function @(
     'Assert-TaskName',
     'Test-JsonText',
     'ConvertFrom-JsonCompat',
+    'ConvertTo-AsciiSafeJson',
     'Get-VaultDisplayName',
     'Get-DiscoveredVaults',
     'Resolve-VaultPath',

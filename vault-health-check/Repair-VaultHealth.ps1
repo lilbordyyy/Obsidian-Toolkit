@@ -670,17 +670,31 @@ if ($Apply -and $plannedCount -gt 0) {
         New-Item -ItemType Directory -Force -Path $backupFullPath | Out-Null
     }
     $baseName = "VaultHealth-Repair-$timestamp"
+    $logBaseName = $baseName
     if (-not $NoBackup) {
         $backupArchive = Join-Path $backupFullPath ($baseName + '.zip')
         $suffix = 0
         while (Test-Path -LiteralPath $backupArchive) {
             $suffix++
-            $backupArchive = Join-Path $backupFullPath ("$baseName-$suffix.zip")
+            $logBaseName = "$baseName-$suffix"
+            $backupArchive = Join-Path $backupFullPath ($logBaseName + '.zip')
         }
+        $requiredBackupEntries = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($edit in $plannedEdits.Values) {
+            [void]$requiredBackupEntries.Add([string]$edit.Relative)
+        }
+        foreach ($move in $plannedMoves) {
+            [void]$requiredBackupEntries.Add([string]$move.Relative)
+        }
+        $backedUpEntries = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        $skippedBackupFiles = New-Object 'System.Collections.Generic.List[string]'
+
         Add-Type -AssemblyName System.IO.Compression
         Add-Type -AssemblyName System.IO.Compression.FileSystem
-        $archive = [System.IO.Compression.ZipFile]::Open($backupArchive, [System.IO.Compression.ZipArchiveMode]::Create)
+        $archive = $null
+        $backupSucceeded = $false
         try {
+            $archive = [System.IO.Compression.ZipFile]::Open($backupArchive, [System.IO.Compression.ZipArchiveMode]::Create)
             $zipStack = New-Object 'System.Collections.Generic.Stack[System.IO.DirectoryInfo]'
             $zipDepthStack = New-Object 'System.Collections.Generic.Stack[int]'
             $zipStack.Push((New-Object System.IO.DirectoryInfo $vaultRoot))
@@ -688,18 +702,51 @@ if ($Apply -and $plannedCount -gt 0) {
             while ($zipStack.Count -gt 0) {
                 $current = $zipStack.Pop()
                 $zipDepth = $zipDepthStack.Pop()
+                $dirFiles = @()
                 try {
-                    foreach ($file in $current.EnumerateFiles()) {
-                        if (Test-IsSymlinkOrJunction -Entry $file) { continue }
-                        $entryName = $file.FullName.Substring($rootPrefix.Length).Replace('\', '/')
-                        [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-                            $archive,
+                    $dirFiles = @($current.EnumerateFiles())
+                } catch {
+                    $dirFiles = @()
+                }
+                foreach ($file in $dirFiles) {
+                    if (Test-IsSymlinkOrJunction -Entry $file) { continue }
+                    $entryName = $file.FullName.Substring($rootPrefix.Length).Replace('\', '/')
+                    $srcStream = $null
+                    $entryStream = $null
+                    $zipEntry = $null
+                    $entryCopied = $false
+                    try {
+                        $srcStream = [System.IO.File]::Open(
                             $file.FullName,
-                            $entryName,
-                            [System.IO.Compression.CompressionLevel]::Optimal
+                            [System.IO.FileMode]::Open,
+                            [System.IO.FileAccess]::Read,
+                            [System.IO.FileShare]::ReadWrite
                         )
+                        $zipEntry = $archive.CreateEntry($entryName, [System.IO.Compression.CompressionLevel]::Optimal)
+                        try {
+                            $zipEntry.LastWriteTime = New-Object System.DateTimeOffset($file.LastWriteTime)
+                        } catch {}
+                        $entryStream = $zipEntry.Open()
+                        $srcStream.CopyTo($entryStream)
+                        $entryCopied = $true
+                        [void]$backedUpEntries.Add($entryName)
+                    } catch {
+                        if ($null -ne $entryStream) {
+                            $entryStream.Dispose()
+                            $entryStream = $null
+                        }
+                        if (-not $entryCopied -and $null -ne $zipEntry) {
+                            try { $zipEntry.Delete() } catch {}
+                        }
+                        if ($requiredBackupEntries.Contains($entryName)) {
+                            throw "Could not back up planned repair target '$entryName' before applying changes: $($_.Exception.Message)"
+                        }
+                        $skippedBackupFiles.Add("$entryName ($($_.Exception.Message))")
+                    } finally {
+                        if ($null -ne $entryStream) { $entryStream.Dispose() }
+                        if ($null -ne $srcStream) { $srcStream.Dispose() }
                     }
-                } catch {}
+                }
                 if ($zipDepth -ge 64) { continue }
                 try {
                     foreach ($child in $current.EnumerateDirectories()) {
@@ -710,11 +757,30 @@ if ($Apply -and $plannedCount -gt 0) {
                     }
                 } catch {}
             }
+            foreach ($requiredEntry in $requiredBackupEntries) {
+                if (-not $backedUpEntries.Contains($requiredEntry)) {
+                    throw "Could not back up planned repair target '$requiredEntry' before applying changes."
+                }
+            }
+            $backupSucceeded = $true
         } finally {
             if ($null -ne $archive) { $archive.Dispose() }
+            if (-not $backupSucceeded -and (Test-Path -LiteralPath $backupArchive -PathType Leaf)) {
+                Remove-Item -LiteralPath $backupArchive -Force -ErrorAction SilentlyContinue
+            }
+        }
+        if ($skippedBackupFiles.Count -gt 0) {
+            $sampleSkipped = ($skippedBackupFiles | Select-Object -First 5) -join '; '
+            $extraSkipped = if ($skippedBackupFiles.Count -gt 5) { "; +$($skippedBackupFiles.Count - 5) more" } else { '' }
+            $skipMsg = "Skipped $($skippedBackupFiles.Count) locked or unreadable file(s) during pre-repair backup: $sampleSkipped$extraSkipped"
+            if ($OutputFormat -eq 'Json') {
+                [Console]::Error.WriteLine("WARN: $skipMsg")
+            } else {
+                Write-Warning $skipMsg
+            }
         }
     }
-    $changeLogPath = Join-Path $backupFullPath ($baseName + '.json')
+    $changeLogPath = Join-Path $backupFullPath ($logBaseName + '.json')
     $log = [ordered]@{
         createdAt = (Get-Date -Format 'dd-MM-yyyy HH:mm:ss')
         vaultPath = $vaultRoot
@@ -756,7 +822,7 @@ if ($OutputFormat -eq 'Json') {
         backupArchive = $backupArchive
         changeLog = $changeLogPath
     }
-    [Console]::Out.WriteLine(($result | ConvertTo-Json -Depth 8))
+    [Console]::Out.WriteLine((ConvertTo-AsciiSafeJson -InputObject $result -Depth 8))
     return
 } else {
     if ($Apply -and $plannedCount -gt 0) {

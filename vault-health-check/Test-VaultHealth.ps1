@@ -50,7 +50,7 @@ function Exit-WithEarlyError {
             warnings  = 0
             error     = $Message
         }
-        Write-Output ($errObj | ConvertTo-Json -Depth 4)
+        Write-Output (ConvertTo-AsciiSafeJson -InputObject $errObj -Depth 4)
     } else {
         Write-Host "[FAIL] $Message"
     }
@@ -1597,7 +1597,7 @@ if ($isJson) {
             sync               = $syncHealth
         }
     }
-    Write-Output ($resultObj | ConvertTo-Json -Depth 6)
+    Write-Output (ConvertTo-AsciiSafeJson -InputObject $resultObj -Depth 6)
 } else {
     if ($fails -eq 0) {
         Write-Host "=== OVERALL: PASS (0 fails, $warns warning(s)) ==="
