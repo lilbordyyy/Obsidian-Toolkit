@@ -11,6 +11,8 @@ param(
     [switch]$SkipOrphans,
     [switch]$SkipAttachments,
     [switch]$SkipFrontmatter,
+    [switch]$SkipObsidianJson,
+    [switch]$SkipGit,
     [string[]]$TaskNames = @(),
     [string[]]$RequiredFiles = @(),
     [string]$Branch = 'main',
@@ -29,7 +31,20 @@ $warns = 0
 $runTimestamp = Get-Date -Format 'dd-MM-yyyy HH:mm'
 $invCulture = [System.Globalization.CultureInfo]::InvariantCulture
 $ord = [System.StringComparison]::Ordinal
+$ordIgnoreComp = [System.StringComparison]::OrdinalIgnoreCase
 $ordIgnore = [System.StringComparer]::OrdinalIgnoreCase
+$rxCompiled = [System.Text.RegularExpressions.RegexOptions]::Compiled
+$rxNone = [System.Text.RegularExpressions.RegexOptions]::None
+$rxFmOpenLine = [System.Text.RegularExpressions.Regex]::new('^---[ \t]*$', $rxNone)
+$rxFmCloseFence = [System.Text.RegularExpressions.Regex]::new('(?m)^(?:---|\.\.\.)[ \t]*\r?$', $rxCompiled)
+$rxFmTopKey = [System.Text.RegularExpressions.Regex]::new('^(?:"([^"]+)"|''([^'']+)''|([^\s:#][^:#]*?))\s*:(?:\s+(.*)|\s*)$', $rxNone)
+$rxFmBlockScalar = [System.Text.RegularExpressions.Regex]::new('^[|>][+-]?\d*(?:\s+#.*)?$', $rxNone)
+$rxFmDashItem = [System.Text.RegularExpressions.Regex]::new('^-\s+(.*)$', $rxNone)
+$rxFmDashSubKey = [System.Text.RegularExpressions.Regex]::new('^(?:"[^"]+"|''[^'']+''|[^\s:#][^:#]*?)\s*:\s+(.*)$', $rxNone)
+$rxFmSubKey = [System.Text.RegularExpressions.Regex]::new('^(?:"[^"]+"|''[^'']+''|[^\s:#][^:#]*?)\s*:(?:\s+(.*)|\s*)$', $rxNone)
+$fmWsChars = [char[]]@(' ', "`t")
+$fmTopKeys = [System.Collections.Generic.HashSet[string]]::new($ordIgnore)
+$specialWikiChars = [char[]]@('|', '#', '\', ':', '{', '<', '.', '/')
 $isJson = ($OutputFormat -eq 'Json')
 
 function Write-TextLine {
@@ -98,11 +113,11 @@ function Resolve-RelativeVaultPath {
         [string[]]$ParentParts,
         [string]$Target
     )
-    if ([string]::IsNullOrEmpty($Target) -or $Target.EndsWith('/', [System.StringComparison]::Ordinal)) {
+    if ([string]::IsNullOrEmpty($Target) -or $Target[$Target.Length - 1] -eq '/') {
         return $null
     }
-    $parts = New-Object 'System.Collections.Generic.List[string]'
-    if (-not $Target.StartsWith('/', [System.StringComparison]::Ordinal)) {
+    $parts = [System.Collections.Generic.List[string]]::new($ParentParts.Length + 4)
+    if ($Target[0] -ne '/') {
         foreach ($pp in $ParentParts) {
             $parts.Add($pp)
         }
@@ -207,22 +222,19 @@ function Test-YamlFrontmatter {
         [string]$RelPath,
         [System.Collections.Generic.List[object]]$Issues
     )
-    if ([string]::IsNullOrEmpty($RawText) -or -not $RawText.StartsWith('---', [System.StringComparison]::Ordinal)) {
+    if ([string]::IsNullOrEmpty($RawText) -or -not $RawText.StartsWith('---', $ord)) {
         return $false
     }
-    $lines = $RawText -split "\r?\n"
-    if ($lines.Length -eq 0 -or $lines[0] -notmatch '^---[ \t]*$') {
+    $nl1 = $RawText.IndexOf("`n")
+    $firstLineLen = if ($nl1 -ge 0) {
+        if ($nl1 -gt 0 -and $RawText[$nl1 - 1] -eq "`r") { $nl1 - 1 } else { $nl1 }
+    } else {
+        $RawText.Length
+    }
+    if ($firstLineLen -gt 3 -and -not $rxFmOpenLine.IsMatch($RawText.Substring(0, $firstLineLen))) {
         return $false
     }
-
-    $closeIdx = -1
-    for ($i = 1; $i -lt $lines.Length; $i++) {
-        if ($lines[$i] -match '^(?:---|\.\.\.)[ \t]*$') {
-            $closeIdx = $i
-            break
-        }
-    }
-    if ($closeIdx -lt 0) {
+    if ($nl1 -lt 0) {
         $Issues.Add([PSCustomObject]@{
             Path   = $RelPath
             Line   = 1
@@ -231,30 +243,79 @@ function Test-YamlFrontmatter {
         return $true
     }
 
-    $topKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $bodyStart = $nl1 + 1
+    $closeMatch = $rxFmCloseFence.Match($RawText, $bodyStart)
+    if (-not $closeMatch.Success) {
+        $Issues.Add([PSCustomObject]@{
+            Path   = $RelPath
+            Line   = 1
+            Reason = 'unclosed frontmatter fence'
+        })
+        return $true
+    }
+
+    $fmLen = $closeMatch.Index - $bodyStart
+    if ($fmLen -le 0) {
+        return $true
+    }
+    # Trim the single line ending immediately before the closing fence line
+    if ($RawText[$bodyStart + $fmLen - 1] -eq "`n") {
+        $fmLen--
+        if ($fmLen -gt 0 -and $RawText[$bodyStart + $fmLen - 1] -eq "`r") {
+            $fmLen--
+        }
+    }
+    if ($fmLen -le 0) {
+        return $true
+    }
+
+    $fmBlock = $RawText.Substring($bodyStart, $fmLen)
+    $fmHasTab = ($fmBlock.IndexOf("`t") -ge 0)
+    $fmHasWiki = ($fmBlock.IndexOf('[[', $ord) -ge 0)
+    $fmHasBlockChar = ($fmBlock.IndexOf('|') -ge 0) -or ($fmBlock.IndexOf('>') -ge 0)
+    $lines = $fmBlock.Split("`n")
+
+    $fmTopKeys.Clear()
     $inBlockScalar = $false
     $blockParentIndent = -1
     $blockContentIndent = -1
 
-    for ($i = 1; $i -lt $closeIdx; $i++) {
+    for ($i = 0; $i -lt $lines.Length; $i++) {
         $line = $lines[$i]
-        $lineNum = $i + 1
-        if ([string]::IsNullOrWhiteSpace($line)) {
+        $lineLen = $line.Length
+        if ($lineLen -gt 0 -and $line[$lineLen - 1] -eq "`r") {
+            $lineLen--
+            $line = $line.Substring(0, $lineLen)
+        }
+        if ($lineLen -eq 0 -or [string]::IsNullOrWhiteSpace($line)) {
             continue
         }
+        $lineNum = $i + 2
 
         $leadingSpaces = 0
         $hasLeadingTab = $false
-        for ($c = 0; $c -lt $line.Length; $c++) {
-            if ($line[$c] -eq ' ') {
-                $leadingSpaces++
-            } elseif ($line[$c] -eq "`t") {
-                if (-not $inBlockScalar -or $blockContentIndent -lt 0 -or $leadingSpaces -lt $blockContentIndent) {
-                    $hasLeadingTab = $true
+        $trimmed = $line
+        if (-not $fmHasTab) {
+            if ($line[0] -eq ' ') {
+                $trimmed = $line.TrimStart(' ')
+                $leadingSpaces = $lineLen - $trimmed.Length
+            }
+        } else {
+            for ($c = 0; $c -lt $lineLen; $c++) {
+                $ch = $line[$c]
+                if ($ch -eq ' ') {
+                    $leadingSpaces++
+                } elseif ($ch -eq "`t") {
+                    if (-not $inBlockScalar -or $blockContentIndent -lt 0 -or $leadingSpaces -lt $blockContentIndent) {
+                        $hasLeadingTab = $true
+                    }
+                    break
+                } else {
+                    break
                 }
-                break
-            } else {
-                break
+            }
+            if ($leadingSpaces -gt 0 -or $hasLeadingTab) {
+                $trimmed = $line.TrimStart($fmWsChars)
             }
         }
 
@@ -287,82 +348,123 @@ function Test-YamlFrontmatter {
             })
         }
 
-        $trimmed = $line.TrimStart([char[]]@(' ', "`t"))
-        if ($trimmed.StartsWith('#', [System.StringComparison]::Ordinal)) {
+        if ($trimmed[0] -eq '#') {
             continue
         }
 
-        if ($leadingSpaces -eq 0 -and -not $hasLeadingTab -and -not $trimmed.StartsWith('-', [System.StringComparison]::Ordinal)) {
-            if ($trimmed -match '^(?:"([^"]+)"|''([^'']+)''|([^\s:#][^:#]*?))\s*:(?:\s+(.*)|\s*)$') {
-                $keyName = if ($Matches[1]) {
-                    $Matches[1]
-                } elseif ($Matches[2]) {
-                    $Matches[2]
-                } else {
-                    $Matches[3].Trim()
+        if ($leadingSpaces -eq 0 -and -not $hasLeadingTab -and $trimmed[0] -ne '-') {
+            $matchedKey = $false
+            $keyName = ''
+            $valPart = ''
+            if ($trimmed[0] -ne '"' -and $trimmed[0] -ne "'") {
+                $colonIdx = $trimmed.IndexOf(':')
+                if ($colonIdx -gt 0 -and $trimmed.IndexOf('#', 0, $colonIdx) -lt 0) {
+                    $afterColon = $colonIdx + 1
+                    if ($afterColon -eq $trimmed.Length -or $trimmed[$afterColon] -eq ' ' -or $trimmed[$afterColon] -eq "`t") {
+                        $matchedKey = $true
+                        $keyName = $trimmed.Substring(0, $colonIdx).Trim()
+                        if ($afterColon -lt $trimmed.Length) {
+                            $valPart = $trimmed.Substring($afterColon).TrimStart($fmWsChars)
+                        }
+                    }
                 }
-                $valPart = if ($Matches[4]) { $Matches[4] } else { '' }
+            } else {
+                $keyMatch = $rxFmTopKey.Match($trimmed)
+                if ($keyMatch.Success) {
+                    $matchedKey = $true
+                    if ($keyMatch.Groups[1].Success) {
+                        $keyName = $keyMatch.Groups[1].Value
+                    } elseif ($keyMatch.Groups[2].Success) {
+                        $keyName = $keyMatch.Groups[2].Value
+                    } else {
+                        $keyName = $keyMatch.Groups[3].Value.Trim()
+                    }
+                    if ($keyMatch.Groups[4].Success) {
+                        $valPart = $keyMatch.Groups[4].Value
+                    }
+                }
+            }
 
-                if (-not $topKeys.Add($keyName)) {
+            if ($matchedKey) {
+                if (-not $fmTopKeys.Add($keyName)) {
                     $Issues.Add([PSCustomObject]@{
                         Path   = $RelPath
                         Line   = $lineNum
                         Reason = "duplicate top-level key '$keyName'"
                     })
                 }
-                if ($valPart -match '^[|>][+-]?\d*(?:\s+#.*)?$') {
+                if ($fmHasBlockChar -and $valPart.Length -gt 0 -and ($valPart[0] -eq '|' -or $valPart[0] -eq '>') -and $rxFmBlockScalar.IsMatch($valPart)) {
                     $inBlockScalar = $true
                     $blockParentIndent = 0
                     $blockContentIndent = -1
                     continue
                 }
-                if (Test-HasUnquotedBareWikilink -ValueText $valPart) {
-                    $Issues.Add([PSCustomObject]@{
-                        Path   = $RelPath
-                        Line   = $lineNum
-                        Reason = 'unquoted bare wikilink value'
-                    })
+                if ($fmHasWiki -and $valPart.Length -ge 5 -and $valPart.IndexOf('[[', $ord) -ge 0) {
+                    $vLast = $valPart.Length - 1
+                    $isSimpleQuoted = (($valPart[0] -eq '"' -and $valPart[$vLast] -eq '"' -and $valPart.IndexOf('"', 1, $vLast - 1) -lt 0) -or
+                        ($valPart[0] -eq "'" -and $valPart[$vLast] -eq "'" -and $valPart.IndexOf("'", 1, $vLast - 1) -lt 0))
+                    if (-not $isSimpleQuoted -and (Test-HasUnquotedBareWikilink -ValueText $valPart)) {
+                        $Issues.Add([PSCustomObject]@{
+                            Path   = $RelPath
+                            Line   = $lineNum
+                            Reason = 'unquoted bare wikilink value'
+                        })
+                    }
                 }
             }
             continue
         }
 
+        if (-not $fmHasBlockChar -and (-not $fmHasWiki -or $trimmed.IndexOf('[[', $ord) -lt 0)) {
+            continue
+        }
+
         $itemVal = ''
-        if ($trimmed -match '^-\s+(.*)$') {
-            $itemVal = $Matches[1]
-            if ($itemVal -match '^[|>][+-]?\d*(?:\s+#.*)?$') {
+        $dashMatch = $rxFmDashItem.Match($trimmed)
+        if ($dashMatch.Success) {
+            $itemVal = $dashMatch.Groups[1].Value
+            if ($fmHasBlockChar -and $itemVal.Length -gt 0 -and ($itemVal[0] -eq '|' -or $itemVal[0] -eq '>') -and $rxFmBlockScalar.IsMatch($itemVal)) {
                 $inBlockScalar = $true
                 $blockParentIndent = $leadingSpaces
                 $blockContentIndent = -1
                 continue
             }
-            if ($itemVal -match '^(?:"[^"]+"|''[^'']+''|[^\s:#][^:#]*?)\s*:\s+(.*)$') {
-                $itemVal = $Matches[1]
-                if ($itemVal -match '^[|>][+-]?\d*(?:\s+#.*)?$') {
+            $subDashMatch = $rxFmDashSubKey.Match($itemVal)
+            if ($subDashMatch.Success) {
+                $itemVal = $subDashMatch.Groups[1].Value
+                if ($fmHasBlockChar -and $itemVal.Length -gt 0 -and ($itemVal[0] -eq '|' -or $itemVal[0] -eq '>') -and $rxFmBlockScalar.IsMatch($itemVal)) {
                     $inBlockScalar = $true
                     $blockParentIndent = $leadingSpaces + 2
                     $blockContentIndent = -1
                     continue
                 }
             }
-        } elseif ($trimmed -match '^(?:"[^"]+"|''[^'']+''|[^\s:#][^:#]*?)\s*:(?:\s+(.*)|\s*)$') {
-            if ($Matches[1]) { $itemVal = $Matches[1] }
-            if ($itemVal -match '^[|>][+-]?\d*(?:\s+#.*)?$') {
-                $inBlockScalar = $true
-                $blockParentIndent = $leadingSpaces
-                $blockContentIndent = -1
-                continue
-            }
         } else {
-            $itemVal = $trimmed
+            $subKeyMatch = $rxFmSubKey.Match($trimmed)
+            if ($subKeyMatch.Success) {
+                if ($subKeyMatch.Groups[1].Success) { $itemVal = $subKeyMatch.Groups[1].Value }
+                if ($fmHasBlockChar -and $itemVal.Length -gt 0 -and ($itemVal[0] -eq '|' -or $itemVal[0] -eq '>') -and $rxFmBlockScalar.IsMatch($itemVal)) {
+                    $inBlockScalar = $true
+                    $blockParentIndent = $leadingSpaces
+                    $blockContentIndent = -1
+                    continue
+                }
+            } else {
+                $itemVal = $trimmed
+            }
         }
 
-        if (Test-HasUnquotedBareWikilink -ValueText $itemVal) {
-            $Issues.Add([PSCustomObject]@{
-                Path   = $RelPath
-                Line   = $lineNum
-                Reason = 'unquoted bare wikilink value'
-            })
+        if ($fmHasWiki -and $itemVal.Length -ge 5 -and $itemVal.IndexOf('[[', $ord) -ge 0) {
+            $iLast = $itemVal.Length - 1
+            $isSimpleQuotedItem = (($itemVal[0] -eq '"' -and $itemVal[$iLast] -eq '"' -and $itemVal.IndexOf('"', 1, $iLast - 1) -lt 0) -or
+                ($itemVal[0] -eq "'" -and $itemVal[$iLast] -eq "'" -and $itemVal.IndexOf("'", 1, $iLast - 1) -lt 0))
+            if (-not $isSimpleQuotedItem -and (Test-HasUnquotedBareWikilink -ValueText $itemVal)) {
+                $Issues.Add([PSCustomObject]@{
+                    Path   = $RelPath
+                    Line   = $lineNum
+                    Reason = 'unquoted bare wikilink value'
+                })
+            }
         }
     }
     return $true
@@ -520,7 +622,15 @@ while ($dirStack.Count -gt 0) {
 $obsidianDir = Join-Path $vaultRoot '.obsidian'
 $badJson = New-Object 'System.Collections.Generic.List[string]'
 $obsJsonCheck = $null
-if (Test-Path -LiteralPath $obsidianDir -PathType Container) {
+if ($SkipObsidianJson) {
+    Write-TextLine '[SKIP] Obsidian JSON check skipped'
+    $obsJsonCheck = [ordered]@{
+        status  = 'SKIP'
+        total   = 0
+        valid   = 0
+        invalid = @()
+    }
+} elseif (Test-Path -LiteralPath $obsidianDir -PathType Container) {
     foreach ($jf in $obsidianJsonFiles) {
         $raw = $null
         try {
@@ -586,31 +696,25 @@ $frontmatterCheck = [ordered]@{ status = 'SKIP'; checked = 0; issues = @() }
 if ($needContentScan) {
     $validTargets = [System.Collections.Generic.HashSet[string]]::new($ordIgnore)
     $exactVaultTargets = [System.Collections.Generic.HashSet[string]]::new($ordIgnore)
-    $incoming = [System.Collections.Generic.Dictionary[string, int]]::new($ordIgnore)
+    $exactNoteKeys = [System.Collections.Generic.HashSet[string]]::new($ordIgnore)
+    $unlinkedNotes = [System.Collections.Generic.HashSet[string]]::new($ordIgnore)
     $noteMeta = [System.Collections.Generic.List[object]]::new($mdFiles.Count)
-    $baseToKeys = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[string]]]::new($ordIgnore)
     $baseToRelPaths = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[string]]]::new($ordIgnore)
     $suffixToKeys = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[string]]]::new($ordIgnore)
+    $wikiCache = [System.Collections.Generic.Dictionary[string, object]]::new($ordIgnore)
 
     $attachmentByRel = [System.Collections.Generic.Dictionary[string, System.IO.FileInfo]]::new($ordIgnore)
     $attachSuffixToRels = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[string]]]::new($ordIgnore)
-    $attachNameToRels = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[string]]]::new($ordIgnore)
     $referencedAttachments = [System.Collections.Generic.HashSet[string]]::new($ordIgnore)
 
     $buildLinkIndexes = $needLinkScan
     $buildAttachmentIndex = (-not $SkipAttachments)
+    $hasAttachments = ($buildAttachmentIndex -and $attachmentFiles.Count -gt 0)
 
-    if ($buildAttachmentIndex) {
+    if ($hasAttachments) {
         foreach ($af in $attachmentFiles) {
             $aRel = $af.FullName.Substring($rootPrefixLen).Replace('\', '/')
             $attachmentByRel[$aRel] = $af
-
-            $nameList = $null
-            if (-not $attachNameToRels.TryGetValue($af.Name, [ref]$nameList)) {
-                $nameList = [System.Collections.Generic.List[string]]::new()
-                $attachNameToRels[$af.Name] = $nameList
-            }
-            $nameList.Add($aRel)
 
             $slashIdx = $aRel.IndexOf('/')
             while ($slashIdx -ge 0) {
@@ -639,27 +743,23 @@ if ($needContentScan) {
             $relNoExtKey = $relNoExt.ToLowerInvariant()
             $baseName = $vf.BaseName
             $lastSlash = $relPath.LastIndexOf('/')
-            $parentParts = if ($lastSlash -gt 0) { $relPath.Substring(0, $lastSlash).Split('/') } else { @() }
+            $parentDir = if ($lastSlash -gt 0) { $relPath.Substring(0, $lastSlash) } else { '' }
+            $parentPrefix = if ($lastSlash -gt 0) { $relPath.Substring(0, $lastSlash + 1) } else { '' }
 
             $noteMeta.Add([PSCustomObject]@{
-                File        = $vf
-                RelPath     = $relPath
-                RelNoExt    = $relNoExtKey
-                ParentParts = $parentParts
+                File         = $vf
+                RelPath      = $relPath
+                RelNoExt     = $relNoExtKey
+                ParentDir    = $parentDir
+                ParentPrefix = $parentPrefix
             })
 
             if ($buildLinkIndexes) {
                 [void]$validTargets.Add($relNoExt)
                 [void]$exactVaultTargets.Add($relNoExt)
                 [void]$validTargets.Add($baseName)
-                $incoming[$relNoExtKey] = 0
-
-                $baseList = $null
-                if (-not $baseToKeys.TryGetValue($baseName, [ref]$baseList)) {
-                    $baseList = [System.Collections.Generic.List[string]]::new()
-                    $baseToKeys[$baseName] = $baseList
-                }
-                $baseList.Add($relNoExtKey)
+                [void]$exactNoteKeys.Add($relNoExtKey)
+                [void]$unlinkedNotes.Add($relNoExtKey)
 
                 $baseRelList = $null
                 if (-not $baseToRelPaths.TryGetValue($baseName, [ref]$baseRelList)) {
@@ -691,23 +791,24 @@ if ($needContentScan) {
         }
     }
 
-    $rxOpts = [System.Text.RegularExpressions.RegexOptions]::Compiled
-    $rxFencedBacktick = New-Object System.Text.RegularExpressions.Regex '(?ms)^[ \t>]*(`{3,})[^\r\n]*\r?\n.*?^[ \t>]*\1\s*$', $rxOpts
-    $rxFencedTilde = New-Object System.Text.RegularExpressions.Regex '(?ms)^[ \t>]*(~{3,})[^\r\n]*\r?\n.*?^[ \t>]*\1\s*$', $rxOpts
-    $rxObsidianComment = New-Object System.Text.RegularExpressions.Regex '(?s)%%.*?%%', $rxOpts
-    $rxHtmlComment = New-Object System.Text.RegularExpressions.Regex '(?s)<!--.*?-->', $rxOpts
-    $rxInlineMulti = New-Object System.Text.RegularExpressions.Regex '(`{2,})[\s\S]*?\1', $rxOpts
-    $rxInlineSingle = New-Object System.Text.RegularExpressions.Regex '`[^`\r\n]*`', $rxOpts
-    $rxLink = New-Object System.Text.RegularExpressions.Regex '\[\[([^\]\r\n]+)\]\]', $rxOpts
-    $rxMdLink = New-Object System.Text.RegularExpressions.Regex '(?<!\[)(!)?\[[^\[\]\r\n]*\]\((<[^>\r\n]+>|(?:[^()\r\n]|\([^()\r\n]*\))+)\)', $rxOpts
-    $rxExternalScheme = New-Object System.Text.RegularExpressions.Regex '^[A-Za-z][A-Za-z0-9+.-]+:', $rxOpts
+    $rxOpts = $rxCompiled
+    $rxFencedBacktick = [System.Text.RegularExpressions.Regex]::new('(?ms)^[ \t>]*(`{3,})[^\r\n]*\r?\n.*?^[ \t>]*\1\s*$', $rxOpts)
+    $rxFencedTilde = [System.Text.RegularExpressions.Regex]::new('(?ms)^[ \t>]*(~{3,})[^\r\n]*\r?\n.*?^[ \t>]*\1\s*$', $rxNone)
+    $rxObsidianComment = [System.Text.RegularExpressions.Regex]::new('(?s)%%.*?%%', $rxNone)
+    $rxHtmlComment = [System.Text.RegularExpressions.Regex]::new('(?s)<!--.*?-->', $rxNone)
+    $rxInlineMulti = [System.Text.RegularExpressions.Regex]::new('(`{2,})[\s\S]*?\1', $rxNone)
+    $rxInlineSingle = [System.Text.RegularExpressions.Regex]::new('`[^`\r\n]*`', $rxOpts)
+    $rxLink = [System.Text.RegularExpressions.Regex]::new('\[\[([^\]\r\n]+)\]\]', $rxOpts)
+    $rxMdLink = [System.Text.RegularExpressions.Regex]::new('(?<!\[)(!)?\[[^\[\]\r\n]*\]\((<[^>\r\n]+>|(?:[^()\r\n]|\([^()\r\n]*\))+)\)', $rxOpts)
+    $rxMdTitleStrip = [System.Text.RegularExpressions.Regex]::new('\s+(?:"[^"]*"|''[^'']*'')$', $rxNone)
+    $rxExternalScheme = [System.Text.RegularExpressions.Regex]::new('^[A-Za-z][A-Za-z0-9+.-]+:', $rxNone)
 
     function Register-AttachmentRef {
         param(
             [string]$Target,
             [bool]$ExactOnly
         )
-        if (-not $buildAttachmentIndex -or [string]::IsNullOrEmpty($Target)) { return }
+        if (-not $hasAttachments -or [string]::IsNullOrEmpty($Target)) { return }
         if ($attachmentByRel.ContainsKey($Target)) {
             [void]$referencedAttachments.Add($Target)
             return
@@ -716,50 +817,7 @@ if ($needContentScan) {
         $list = $null
         if ($attachSuffixToRels.TryGetValue($Target, [ref]$list)) {
             foreach ($ar in $list) { [void]$referencedAttachments.Add($ar) }
-        } elseif ($attachNameToRels.TryGetValue($Target, [ref]$list)) {
-            foreach ($ar in $list) { [void]$referencedAttachments.Add($ar) }
         }
-    }
-
-    function Register-NoteRef {
-        param(
-            [string]$Target,
-            [string]$SourceRelNoExt,
-            [bool]$ExactOnly
-        )
-        if ($SkipOrphans -or [string]::IsNullOrEmpty($Target)) { return }
-        $tLower = $Target.ToLowerInvariant()
-        $tNoExt = if ($tLower.EndsWith('.md')) {
-            $tLower.Substring(0, $tLower.Length - 3)
-        } else { $tLower }
-
-        if ($incoming.ContainsKey($tNoExt)) {
-            if ($tNoExt -ne $SourceRelNoExt) { $incoming[$tNoExt]++ }
-            return
-        }
-        if ($ExactOnly) { return }
-        $keys = $null
-        if ($suffixToKeys.TryGetValue($tNoExt, [ref]$keys)) {
-            foreach ($k in $keys) {
-                if ($k -ne $SourceRelNoExt) { $incoming[$k]++ }
-            }
-        } elseif ($baseToKeys.TryGetValue($tNoExt, [ref]$keys)) {
-            foreach ($k in $keys) {
-                if ($k -ne $SourceRelNoExt) { $incoming[$k]++ }
-            }
-        }
-    }
-
-    function Strip-IgnoredMarkdown {
-        param([string]$Text)
-        $cleaned = $Text
-        if ($cleaned.IndexOf('```', $ord) -ge 0) { $cleaned = $rxFencedBacktick.Replace($cleaned, '') }
-        if ($cleaned.IndexOf('~~~', $ord) -ge 0) { $cleaned = $rxFencedTilde.Replace($cleaned, '') }
-        if ($cleaned.IndexOf('%%', $ord) -ge 0) { $cleaned = $rxObsidianComment.Replace($cleaned, '') }
-        if ($cleaned.IndexOf('<!--', $ord) -ge 0) { $cleaned = $rxHtmlComment.Replace($cleaned, '') }
-        if ($cleaned.IndexOf('``', $ord) -ge 0) { $cleaned = $rxInlineMulti.Replace($cleaned, '') }
-        if ($cleaned.IndexOf('`', $ord) -ge 0) { $cleaned = $rxInlineSingle.Replace($cleaned, '') }
-        return $cleaned
     }
 
     function Scan-TextLinks {
@@ -767,7 +825,8 @@ if ($needContentScan) {
             [string]$RawText,
             [string]$SourceRelPath,
             [string]$SourceRelNoExt,
-            [string[]]$ParentParts,
+            [string]$ParentDir,
+            [string]$ParentPrefix,
             [bool]$RecordLinkFindings,
             [bool]$TrackNotes
         )
@@ -775,11 +834,101 @@ if ($needContentScan) {
         $hasMd = ($RawText.IndexOf('](', $ord) -ge 0)
         if (-not $hasWiki -and -not $hasMd) { return }
 
-        $cleaned = Strip-IgnoredMarkdown -Text $RawText
+        $cleaned = $RawText
+        $hasBacktick = ($cleaned.IndexOf('`', $ord) -ge 0)
+        if ($hasBacktick -and $cleaned.IndexOf('```', $ord) -ge 0) { $cleaned = $rxFencedBacktick.Replace($cleaned, '') }
+        if ($cleaned.IndexOf('~~~', $ord) -ge 0) { $cleaned = $rxFencedTilde.Replace($cleaned, '') }
+        if ($cleaned.IndexOf('%%', $ord) -ge 0) { $cleaned = $rxObsidianComment.Replace($cleaned, '') }
+        if ($cleaned.IndexOf('<!--', $ord) -ge 0) { $cleaned = $rxHtmlComment.Replace($cleaned, '') }
+        if ($hasBacktick) {
+            if ($cleaned.IndexOf('``', $ord) -ge 0) { $cleaned = $rxInlineMulti.Replace($cleaned, '') }
+            if ($cleaned.IndexOf('`', $ord) -ge 0) { $cleaned = $rxInlineSingle.Replace($cleaned, '') }
+        }
+
+        $parentPartsCache = $null
 
         if ($hasWiki -and $cleaned.IndexOf('[[', $ord) -ge 0) {
             foreach ($m in $rxLink.Matches($cleaned)) {
                 $rawLink = $m.Groups[1].Value.Trim()
+                if ($rawLink.Length -eq 0) { continue }
+
+                # Fast path: plain bare wikilink (no |, #, \, :, {, <, ., /)
+                if ($rawLink.IndexOfAny($specialWikiChars) -lt 0) {
+                    if ($RecordLinkFindings) { $script:checkedLinks++ }
+                    $cached = $null
+                    if (-not $wikiCache.TryGetValue($rawLink, [ref]$cached)) {
+                        $existsNow = $validTargets.Contains($rawLink)
+                        $ambigArr = $null
+                        $noteKeysArr = $null
+                        $attachArr = $null
+                        if ($existsNow) {
+                            $matchesRel = $null
+                            if ($baseToRelPaths.TryGetValue($rawLink, [ref]$matchesRel) -and $matchesRel.Count -gt 1) {
+                                $ambigArr = @($matchesRel.ToArray())
+                            }
+                            if ($exactNoteKeys.Contains($rawLink)) {
+                                $noteKeysArr = @($rawLink)
+                            } else {
+                                $sKeys = $null
+                                if ($suffixToKeys.TryGetValue($rawLink, [ref]$sKeys)) {
+                                    $noteKeysArr = @($sKeys.ToArray())
+                                }
+                            }
+                            if ($hasAttachments) {
+                                if ($attachmentByRel.ContainsKey($rawLink)) {
+                                    $attachArr = @($rawLink)
+                                } else {
+                                    $aList = $null
+                                    if ($attachSuffixToRels.TryGetValue($rawLink, [ref]$aList)) {
+                                        $attachArr = @($aList.ToArray())
+                                    }
+                                }
+                            }
+                        }
+                        $cached = [PSCustomObject]@{
+                            Exists        = $existsNow
+                            AmbiguousRels = $ambigArr
+                            NoteKeys      = $noteKeysArr
+                            AttachRels    = $attachArr
+                        }
+                        $wikiCache[$rawLink] = $cached
+                    }
+                    if (-not $cached.Exists) {
+                        if ($RecordLinkFindings) {
+                            $brokenLinks.Add([PSCustomObject]@{
+                                Source  = $SourceRelPath
+                                RawLink = $rawLink
+                                Display = "$SourceRelPath -> [[$rawLink]]"
+                            })
+                        }
+                    } else {
+                        if ($RecordLinkFindings -and $null -ne $cached.AmbiguousRels) {
+                            $ambiguousLinks.Add([PSCustomObject]@{
+                                Source  = $SourceRelPath
+                                Link    = $rawLink
+                                Matches = $cached.AmbiguousRels
+                                Display = "$SourceRelPath -> [[$rawLink]] ($($cached.AmbiguousRels.Length) matches)"
+                            })
+                        }
+                        if ($TrackNotes -and $null -ne $cached.NoteKeys -and $unlinkedNotes.Count -gt 0) {
+                            $allCleared = $true
+                            foreach ($k in $cached.NoteKeys) {
+                                if ([string]::Equals($k, $SourceRelNoExt, $ordIgnoreComp)) {
+                                    if ($unlinkedNotes.Contains($k)) { $allCleared = $false }
+                                } else {
+                                    [void]$unlinkedNotes.Remove($k)
+                                }
+                            }
+                            if ($allCleared) { $cached.NoteKeys = $null }
+                        }
+                        if ($hasAttachments -and $null -ne $cached.AttachRels) {
+                            foreach ($ar in $cached.AttachRels) { [void]$referencedAttachments.Add($ar) }
+                            $cached.AttachRels = $null
+                        }
+                    }
+                    continue
+                }
+
                 # Handle escaped pipes inside Markdown tables ([[Note\|Alias]])
                 $target = $rawLink
                 $pipeIdx = $target.IndexOf('|')
@@ -792,20 +941,34 @@ if ($needContentScan) {
                 }
                 $target = $target.Trim().Replace('\', '/')
                 if ($target.Length -eq 0) { continue }
-                if ($target.StartsWith('http://', [System.StringComparison]::OrdinalIgnoreCase) -or $target.StartsWith('https://', [System.StringComparison]::OrdinalIgnoreCase)) { continue }
-                $openBrace = $target.IndexOf('{{', $ord)
-                if ($openBrace -ge 0 -and $target.IndexOf('}}', $openBrace + 2, $ord) -ge 0) { continue }
-                $openTemplater = $target.IndexOf('<%', $ord)
-                if ($openTemplater -ge 0 -and $target.IndexOf('%>', $openTemplater + 2, $ord) -ge 0) { continue }
+                if ($target.IndexOf(':') -ge 0 -and ($target.StartsWith('http://', $ordIgnoreComp) -or $target.StartsWith('https://', $ordIgnoreComp))) { continue }
+                if ($target.IndexOf('{') -ge 0) {
+                    $openBrace = $target.IndexOf('{{', $ord)
+                    if ($openBrace -ge 0 -and $target.IndexOf('}}', $openBrace + 2, $ord) -ge 0) { continue }
+                }
+                if ($target.IndexOf('<') -ge 0) {
+                    $openTemplater = $target.IndexOf('<%', $ord)
+                    if ($openTemplater -ge 0 -and $target.IndexOf('%>', $openTemplater + 2, $ord) -ge 0) { continue }
+                }
 
-                $isRelative = ($target -eq '.') -or ($target -eq '..') -or
-                    $target.StartsWith('./', $ord) -or $target.StartsWith('../', $ord) -or
-                    ($target.IndexOf('/./', $ord) -ge 0) -or ($target.IndexOf('/../', $ord) -ge 0) -or
-                    $target.EndsWith('/.', $ord) -or $target.EndsWith('/..', $ord)
+                $isRelative = $false
+                if ($target.IndexOf('.') -ge 0) {
+                    $isRelative = ($target -eq '.') -or ($target -eq '..') -or
+                        $target.StartsWith('./', $ord) -or $target.StartsWith('../', $ord) -or
+                        ($target.IndexOf('/./', $ord) -ge 0) -or ($target.IndexOf('/../', $ord) -ge 0) -or
+                        $target.EndsWith('/.', $ord) -or $target.EndsWith('/..', $ord)
+                }
 
                 if ($isRelative) {
                     if ($RecordLinkFindings) { $script:checkedLinks++ }
-                    $resolvedTarget = Resolve-RelativeVaultPath -ParentParts $ParentParts -Target $target
+                    if ($target.StartsWith('./', $ord) -and $target.Length -gt 2 -and $target.IndexOf('/.', $ord) -lt 0 -and $target.IndexOf('..', $ord) -lt 0 -and $target.IndexOf('//', $ord) -lt 0 -and -not $target.EndsWith('/', $ord)) {
+                        $resolvedTarget = $ParentPrefix + $target.Substring(2)
+                    } else {
+                        if ($null -eq $parentPartsCache) {
+                            $parentPartsCache = if ($ParentDir.Length -gt 0) { $ParentDir.Split('/') } else { @() }
+                        }
+                        $resolvedTarget = Resolve-RelativeVaultPath -ParentParts $parentPartsCache -Target $target
+                    }
                     $exists = ($null -ne $resolvedTarget) -and $exactVaultTargets.Contains($resolvedTarget)
                     if (-not $exists) {
                         if ($RecordLinkFindings) {
@@ -816,30 +979,104 @@ if ($needContentScan) {
                             })
                         }
                     } else {
-                        if ($TrackNotes) {
-                            Register-NoteRef -Target $resolvedTarget -SourceRelNoExt $SourceRelNoExt -ExactOnly $true
+                        if ($TrackNotes -and $unlinkedNotes.Count -gt 0) {
+                            $tNoExt = if ($resolvedTarget.EndsWith('.md', $ordIgnoreComp)) { $resolvedTarget.Substring(0, $resolvedTarget.Length - 3) } else { $resolvedTarget }
+                            if (-not [string]::Equals($tNoExt, $SourceRelNoExt, $ordIgnoreComp)) { [void]$unlinkedNotes.Remove($tNoExt) }
                         }
-                        Register-AttachmentRef -Target $resolvedTarget -ExactOnly $true
+                        if ($hasAttachments -and $attachmentByRel.ContainsKey($resolvedTarget)) {
+                            [void]$referencedAttachments.Add($resolvedTarget)
+                        }
                     }
                     continue
                 }
 
-                $hadLeadingSlash = $target.StartsWith('/', $ord)
-                $target = $target.TrimStart('/')
-                if ($target.Length -eq 0) { continue }
-
-                if ($RecordLinkFindings) { $script:checkedLinks++ }
-                $targetLower = $target.ToLowerInvariant()
-                $targetNoExt = if ($targetLower.EndsWith('.md')) {
-                    $targetLower.Substring(0, $targetLower.Length - 3)
-                } else { $targetLower }
-
-                $exists = if ($hadLeadingSlash) {
-                    $exactVaultTargets.Contains($target)
-                } else {
-                    $validTargets.Contains($target)
+                $hadLeadingSlash = ($target[0] -eq '/')
+                if ($hadLeadingSlash) {
+                    $target = $target.TrimStart('/')
+                    if ($target.Length -eq 0) { continue }
                 }
 
+                if ($RecordLinkFindings) { $script:checkedLinks++ }
+
+                if (-not $hadLeadingSlash) {
+                    $cached = $null
+                    if (-not $wikiCache.TryGetValue($target, [ref]$cached)) {
+                        $existsNow = $validTargets.Contains($target)
+                        $ambigArr = $null
+                        $noteKeysArr = $null
+                        $attachArr = $null
+                        if ($existsNow) {
+                            $tNoExt = if ($target.EndsWith('.md', $ordIgnoreComp)) { $target.Substring(0, $target.Length - 3) } else { $target }
+                            if ($target.IndexOf('/') -lt 0) {
+                                $matchesRel = $null
+                                if ($baseToRelPaths.TryGetValue($tNoExt, [ref]$matchesRel) -and $matchesRel.Count -gt 1) {
+                                    $ambigArr = @($matchesRel.ToArray())
+                                }
+                            }
+                            if ($exactNoteKeys.Contains($tNoExt)) {
+                                $noteKeysArr = @($tNoExt)
+                            } else {
+                                $sKeys = $null
+                                if ($suffixToKeys.TryGetValue($tNoExt, [ref]$sKeys)) {
+                                    $noteKeysArr = @($sKeys.ToArray())
+                                }
+                            }
+                            if ($hasAttachments) {
+                                if ($attachmentByRel.ContainsKey($target)) {
+                                    $attachArr = @($target)
+                                } else {
+                                    $aList = $null
+                                    if ($attachSuffixToRels.TryGetValue($target, [ref]$aList)) {
+                                        $attachArr = @($aList.ToArray())
+                                    }
+                                }
+                            }
+                        }
+                        $cached = [PSCustomObject]@{
+                            Exists        = $existsNow
+                            AmbiguousRels = $ambigArr
+                            NoteKeys      = $noteKeysArr
+                            AttachRels    = $attachArr
+                        }
+                        $wikiCache[$target] = $cached
+                    }
+                    if (-not $cached.Exists) {
+                        if ($RecordLinkFindings) {
+                            $brokenLinks.Add([PSCustomObject]@{
+                                Source  = $SourceRelPath
+                                RawLink = $rawLink
+                                Display = "$SourceRelPath -> [[$rawLink]]"
+                            })
+                        }
+                    } else {
+                        if ($RecordLinkFindings -and $null -ne $cached.AmbiguousRels) {
+                            $ambiguousLinks.Add([PSCustomObject]@{
+                                Source  = $SourceRelPath
+                                Link    = $rawLink
+                                Matches = $cached.AmbiguousRels
+                                Display = "$SourceRelPath -> [[$rawLink]] ($($cached.AmbiguousRels.Length) matches)"
+                            })
+                        }
+                        if ($TrackNotes -and $null -ne $cached.NoteKeys -and $unlinkedNotes.Count -gt 0) {
+                            $allCleared = $true
+                            foreach ($k in $cached.NoteKeys) {
+                                if ([string]::Equals($k, $SourceRelNoExt, $ordIgnoreComp)) {
+                                    if ($unlinkedNotes.Contains($k)) { $allCleared = $false }
+                                } else {
+                                    [void]$unlinkedNotes.Remove($k)
+                                }
+                            }
+                            if ($allCleared) { $cached.NoteKeys = $null }
+                        }
+                        if ($hasAttachments -and $null -ne $cached.AttachRels) {
+                            foreach ($ar in $cached.AttachRels) { [void]$referencedAttachments.Add($ar) }
+                            $cached.AttachRels = $null
+                        }
+                    }
+                    continue
+                }
+
+                $exists = $exactVaultTargets.Contains($target)
                 if (-not $exists) {
                     if ($RecordLinkFindings) {
                         $brokenLinks.Add([PSCustomObject]@{
@@ -849,21 +1086,13 @@ if ($needContentScan) {
                         })
                     }
                 } else {
-                    if ($RecordLinkFindings -and -not $hadLeadingSlash -and $target.IndexOf('/', $ord) -lt 0) {
-                        $matchesRel = $null
-                        if ($baseToRelPaths.TryGetValue($targetNoExt, [ref]$matchesRel) -and $matchesRel.Count -gt 1) {
-                            $ambiguousLinks.Add([PSCustomObject]@{
-                                Source  = $SourceRelPath
-                                Link    = $rawLink
-                                Matches = @($matchesRel.ToArray())
-                                Display = "$SourceRelPath -> [[$rawLink]] ($($matchesRel.Count) matches)"
-                            })
-                        }
+                    if ($TrackNotes -and $unlinkedNotes.Count -gt 0) {
+                        $tNoExt = if ($target.EndsWith('.md', $ordIgnoreComp)) { $target.Substring(0, $target.Length - 3) } else { $target }
+                        if (-not [string]::Equals($tNoExt, $SourceRelNoExt, $ordIgnoreComp)) { [void]$unlinkedNotes.Remove($tNoExt) }
                     }
-                    if ($TrackNotes) {
-                        Register-NoteRef -Target $target -SourceRelNoExt $SourceRelNoExt -ExactOnly $hadLeadingSlash
+                    if ($hasAttachments -and $attachmentByRel.ContainsKey($target)) {
+                        [void]$referencedAttachments.Add($target)
                     }
-                    Register-AttachmentRef -Target $target -ExactOnly $hadLeadingSlash
                 }
             }
         }
@@ -874,23 +1103,30 @@ if ($needContentScan) {
                 $rawInner = $m.Groups[2].Value.Trim()
                 if ($rawInner.Length -eq 0) { continue }
 
+                $isAngleBracket = ($rawInner[0] -eq '<')
                 $rawDest = ''
-                if ($rawInner.StartsWith('<', $ord)) {
-                    $gtIdx = $rawInner.IndexOf('>', $ord)
+                if ($isAngleBracket) {
+                    $gtIdx = $rawInner.IndexOf('>')
                     if ($gtIdx -le 1) { continue }
                     $rawDest = $rawInner.Substring(1, $gtIdx - 1).Trim()
+                } elseif ($rawInner.IndexOf('"') -ge 0 -or $rawInner.IndexOf("'") -ge 0) {
+                    $rawDest = $rxMdTitleStrip.Replace($rawInner, '').Trim()
                 } else {
-                    $rawDest = ($rawInner -replace '\s+(?:"[^"]*"|''[^'']*'')$', '').Trim()
+                    $rawDest = $rawInner
                 }
                 if ($rawDest.Length -eq 0) { continue }
-                if ($rawDest.StartsWith('#', $ord)) { continue }
-                if ($rxExternalScheme.IsMatch($rawDest)) { continue }
-                $hasUnencodedSpaces = (-not $rawInner.StartsWith('<', $ord)) -and ($rawDest.IndexOf(' ', $ord) -ge 0)
+                if ($rawDest[0] -eq '#') { continue }
+                if ($rawDest.IndexOf(':') -ge 0 -and $rxExternalScheme.IsMatch($rawDest)) { continue }
+                $hasUnencodedSpaces = (-not $isAngleBracket) -and ($rawDest.IndexOf(' ') -ge 0)
 
-                $openBrace = $rawDest.IndexOf('{{', $ord)
-                if ($openBrace -ge 0 -and $rawDest.IndexOf('}}', $openBrace + 2, $ord) -ge 0) { continue }
-                $openTemplater = $rawDest.IndexOf('<%', $ord)
-                if ($openTemplater -ge 0 -and $rawDest.IndexOf('%>', $openTemplater + 2, $ord) -ge 0) { continue }
+                if ($rawDest.IndexOf('{') -ge 0) {
+                    $openBrace = $rawDest.IndexOf('{{', $ord)
+                    if ($openBrace -ge 0 -and $rawDest.IndexOf('}}', $openBrace + 2, $ord) -ge 0) { continue }
+                }
+                if ($rawDest.IndexOf('<') -ge 0) {
+                    $openTemplater = $rawDest.IndexOf('<%', $ord)
+                    if ($openTemplater -ge 0 -and $rawDest.IndexOf('%>', $openTemplater + 2, $ord) -ge 0) { continue }
+                }
 
                 $target = $rawDest
                 $hashIdx = $target.IndexOf('#')
@@ -899,54 +1135,98 @@ if ($needContentScan) {
                 }
                 $target = $target.Trim()
                 if ($target.Length -eq 0) { continue }
-                try {
-                    $target = [System.Uri]::UnescapeDataString($target)
-                } catch {
-                    # Keep raw target if percent-decoding fails
+                if ($target.IndexOf('%') -ge 0) {
+                    try {
+                        $target = [System.Uri]::UnescapeDataString($target)
+                    } catch {
+                        # Keep raw target if percent-decoding fails
+                    }
                 }
                 $target = $target.Trim().Replace('\', '/')
                 if ($target.Length -eq 0) { continue }
 
                 if ($RecordLinkFindings) { $script:checkedMdLinks++ }
 
-                $isExplicitRelative = ($target -eq '.') -or ($target -eq '..') -or
-                    $target.StartsWith('./', $ord) -or $target.StartsWith('../', $ord) -or
-                    ($target.IndexOf('/./', $ord) -ge 0) -or ($target.IndexOf('/../', $ord) -ge 0) -or
-                    $target.EndsWith('/.', $ord) -or $target.EndsWith('/..', $ord)
-                $isVaultRooted = $target.StartsWith('/', $ord)
+                $isExplicitRelative = $false
+                if ($target.IndexOf('.') -ge 0) {
+                    $isExplicitRelative = ($target -eq '.') -or ($target -eq '..') -or
+                        $target.StartsWith('./', $ord) -or $target.StartsWith('../', $ord) -or
+                        ($target.IndexOf('/./', $ord) -ge 0) -or ($target.IndexOf('/../', $ord) -ge 0) -or
+                        $target.EndsWith('/.', $ord) -or $target.EndsWith('/..', $ord)
+                }
+                $isVaultRooted = ($target[0] -eq '/')
 
+                $refTarget = $null
+                $refExact = $true
                 if ($isExplicitRelative -or $isVaultRooted) {
-                    $resolvedTarget = Resolve-RelativeVaultPath -ParentParts $ParentParts -Target $target
-                    $exists = ($null -ne $resolvedTarget) -and $exactVaultTargets.Contains($resolvedTarget)
-                    if (-not $exists) {
-                        if ($RecordLinkFindings) {
-                            $brokenMdLinks.Add([PSCustomObject]@{
-                                Source  = $SourceRelPath
-                                Target  = $rawDest
-                                RawLink = $rawFull
-                                Display = "$SourceRelPath -> $rawFull"
-                            })
+                    $resolvedTarget = $null
+                    if ($target.StartsWith('./', $ord) -and $target.Length -gt 2 -and $target.IndexOf('/.', $ord) -lt 0 -and $target.IndexOf('..', $ord) -lt 0 -and $target.IndexOf('//', $ord) -lt 0 -and $target[$target.Length - 1] -ne '/') {
+                        $resolvedTarget = $ParentPrefix + $target.Substring(2)
+                    } elseif ($target.StartsWith('../', $ord) -and $target.IndexOf('//', $ord) -lt 0 -and $target[$target.Length - 1] -ne '/') {
+                        $tPos = 0
+                        $dirEnd = $ParentDir.Length
+                        $okUp = $true
+                        while (($tPos + 3) -le $target.Length -and $target[$tPos] -eq '.' -and $target[$tPos + 1] -eq '.' -and $target[$tPos + 2] -eq '/') {
+                            if ($dirEnd -le 0) { $okUp = $false; break }
+                            $prevSlash = $ParentDir.LastIndexOf('/', $dirEnd - 1)
+                            $dirEnd = if ($prevSlash -lt 0) { 0 } else { $prevSlash }
+                            $tPos += 3
+                        }
+                        if ($okUp -and $tPos -lt $target.Length) {
+                            $rest = $target.Substring($tPos)
+                            if ($rest -ne '.' -and $rest -ne '..' -and $rest.IndexOf('/.', $ord) -lt 0 -and -not $rest.StartsWith('./', $ord) -and -not $rest.StartsWith('../', $ord)) {
+                                $resolvedTarget = if ($dirEnd -gt 0) { $ParentDir.Substring(0, $dirEnd) + '/' + $rest } else { $rest }
+                            } else {
+                                if ($null -eq $parentPartsCache) {
+                                    $parentPartsCache = if ($ParentDir.Length -gt 0) { $ParentDir.Split('/') } else { @() }
+                                }
+                                $resolvedTarget = Resolve-RelativeVaultPath -ParentParts $parentPartsCache -Target $target
+                            }
+                        } elseif ($okUp) {
+                            if ($null -eq $parentPartsCache) {
+                                $parentPartsCache = if ($ParentDir.Length -gt 0) { $ParentDir.Split('/') } else { @() }
+                            }
+                            $resolvedTarget = Resolve-RelativeVaultPath -ParentParts $parentPartsCache -Target $target
                         }
                     } else {
-                        if ($RecordLinkFindings -and $hasUnencodedSpaces) {
-                            $brokenMdLinks.Add([PSCustomObject]@{
-                                Source  = $SourceRelPath
-                                Target  = $rawDest
-                                RawLink = $rawFull
-                                Display = "$SourceRelPath -> $rawFull"
-                            })
+                        if ($null -eq $parentPartsCache) {
+                            $parentPartsCache = if ($ParentDir.Length -gt 0) { $ParentDir.Split('/') } else { @() }
                         }
-                        if ($TrackNotes) {
-                            Register-NoteRef -Target $resolvedTarget -SourceRelNoExt $SourceRelNoExt -ExactOnly $true
-                        }
-                        Register-AttachmentRef -Target $resolvedTarget -ExactOnly $true
+                        $resolvedTarget = Resolve-RelativeVaultPath -ParentParts $parentPartsCache -Target $target
                     }
-                    continue
+                    if ($null -ne $resolvedTarget -and $exactVaultTargets.Contains($resolvedTarget)) {
+                        $refTarget = $resolvedTarget
+                    }
+                } else {
+                    # Plain relative path: check relative to current folder first, then vault root, then shortest-path
+                    if (-not $target.EndsWith('/', $ord) -and $target.IndexOf('//', $ord) -lt 0) {
+                        $relCandidate = $ParentPrefix + $target
+                    } else {
+                        if ($null -eq $parentPartsCache) {
+                            $parentPartsCache = if ($ParentDir.Length -gt 0) { $ParentDir.Split('/') } else { @() }
+                        }
+                        $relCandidate = Resolve-RelativeVaultPath -ParentParts $parentPartsCache -Target $target
+                    }
+                    if ($null -ne $relCandidate -and $exactVaultTargets.Contains($relCandidate)) {
+                        $refTarget = $relCandidate
+                    } elseif ($ParentPrefix.Length -gt 0 -and $exactVaultTargets.Contains($target)) {
+                        $refTarget = $target
+                    } elseif ($validTargets.Contains($target)) {
+                        $refTarget = $target
+                        $refExact = $false
+                    }
                 }
 
-                # Plain relative path: check relative to current folder first, then vault root, then shortest-path
-                $relCandidate = Resolve-RelativeVaultPath -ParentParts $ParentParts -Target $target
-                if ($null -ne $relCandidate -and $exactVaultTargets.Contains($relCandidate)) {
+                if ($null -eq $refTarget) {
+                    if ($RecordLinkFindings) {
+                        $brokenMdLinks.Add([PSCustomObject]@{
+                            Source  = $SourceRelPath
+                            Target  = $rawDest
+                            RawLink = $rawFull
+                            Display = "$SourceRelPath -> $rawFull"
+                        })
+                    }
+                } else {
                     if ($RecordLinkFindings -and $hasUnencodedSpaces) {
                         $brokenMdLinks.Add([PSCustomObject]@{
                             Source  = $SourceRelPath
@@ -955,48 +1235,36 @@ if ($needContentScan) {
                             Display = "$SourceRelPath -> $rawFull"
                         })
                     }
-                    if ($TrackNotes) {
-                        Register-NoteRef -Target $relCandidate -SourceRelNoExt $SourceRelNoExt -ExactOnly $true
+                    if ($TrackNotes -and $unlinkedNotes.Count -gt 0) {
+                        $tNoExt = if ($refTarget.EndsWith('.md', $ordIgnoreComp)) { $refTarget.Substring(0, $refTarget.Length - 3) } else { $refTarget }
+                        if ($exactNoteKeys.Contains($tNoExt)) {
+                            if (-not [string]::Equals($tNoExt, $SourceRelNoExt, $ordIgnoreComp)) { [void]$unlinkedNotes.Remove($tNoExt) }
+                        } elseif (-not $refExact) {
+                            $keys = $null
+                            if ($suffixToKeys.TryGetValue($tNoExt, [ref]$keys)) {
+                                foreach ($k in $keys) {
+                                    if (-not [string]::Equals($k, $SourceRelNoExt, $ordIgnoreComp)) { [void]$unlinkedNotes.Remove($k) }
+                                }
+                            }
+                        }
                     }
-                    Register-AttachmentRef -Target $relCandidate -ExactOnly $true
-                } elseif ($exactVaultTargets.Contains($target)) {
-                    if ($RecordLinkFindings -and $hasUnencodedSpaces) {
-                        $brokenMdLinks.Add([PSCustomObject]@{
-                            Source  = $SourceRelPath
-                            Target  = $rawDest
-                            RawLink = $rawFull
-                            Display = "$SourceRelPath -> $rawFull"
-                        })
+                    if ($hasAttachments) {
+                        if ($attachmentByRel.ContainsKey($refTarget)) {
+                            [void]$referencedAttachments.Add($refTarget)
+                        } elseif (-not $refExact) {
+                            $aList = $null
+                            if ($attachSuffixToRels.TryGetValue($refTarget, [ref]$aList)) {
+                                foreach ($ar in $aList) { [void]$referencedAttachments.Add($ar) }
+                            }
+                        }
                     }
-                    if ($TrackNotes) {
-                        Register-NoteRef -Target $target -SourceRelNoExt $SourceRelNoExt -ExactOnly $true
-                    }
-                    Register-AttachmentRef -Target $target -ExactOnly $true
-                } elseif ($validTargets.Contains($target)) {
-                    if ($RecordLinkFindings -and $hasUnencodedSpaces) {
-                        $brokenMdLinks.Add([PSCustomObject]@{
-                            Source  = $SourceRelPath
-                            Target  = $rawDest
-                            RawLink = $rawFull
-                            Display = "$SourceRelPath -> $rawFull"
-                        })
-                    }
-                    if ($TrackNotes) {
-                        Register-NoteRef -Target $target -SourceRelNoExt $SourceRelNoExt -ExactOnly $false
-                    }
-                    Register-AttachmentRef -Target $target -ExactOnly $false
-                } elseif ($RecordLinkFindings) {
-                    $brokenMdLinks.Add([PSCustomObject]@{
-                        Source  = $SourceRelPath
-                        Target  = $rawDest
-                        RawLink = $rawFull
-                        Display = "$SourceRelPath -> $rawFull"
-                    })
                 }
             }
         }
     }
 
+    $recordLinksFlag = (-not $SkipLinks)
+    $trackNotesFlag = (-not $SkipOrphans)
     foreach ($n in $noteMeta) {
         $rawText = $null
         try {
@@ -1006,14 +1274,14 @@ if ($needContentScan) {
         }
         if ([string]::IsNullOrEmpty($rawText)) { continue }
 
-        if (-not $SkipFrontmatter) {
+        if (-not $SkipFrontmatter -and $rawText.StartsWith('---', $ord)) {
             if (Test-YamlFrontmatter -RawText $rawText -RelPath $n.RelPath -Issues $frontmatterIssues) {
                 $frontmatterChecked++
             }
         }
 
-        if ($needLinkScan) {
-            Scan-TextLinks -RawText $rawText -SourceRelPath $n.RelPath -SourceRelNoExt $n.RelNoExt -ParentParts $n.ParentParts -RecordLinkFindings (-not $SkipLinks) -TrackNotes (-not $SkipOrphans)
+        if ($needLinkScan -and ($rawText.IndexOf('[[', $ord) -ge 0 -or $rawText.IndexOf('](', $ord) -ge 0)) {
+            Scan-TextLinks -RawText $rawText -SourceRelPath $n.RelPath -SourceRelNoExt $n.RelNoExt -ParentDir $n.ParentDir -ParentPrefix $n.ParentPrefix -RecordLinkFindings $recordLinksFlag -TrackNotes $trackNotesFlag
         }
     }
 
@@ -1029,7 +1297,8 @@ if ($needContentScan) {
             if ([string]::IsNullOrWhiteSpace($rawCanvas)) { continue }
             $cRel = $cf.FullName.Substring($rootPrefixLen).Replace('\', '/')
             $cLastSlash = $cRel.LastIndexOf('/')
-            $cParentParts = if ($cLastSlash -gt 0) { $cRel.Substring(0, $cLastSlash).Split('/') } else { @() }
+            $cParentDir = if ($cLastSlash -gt 0) { $cRel.Substring(0, $cLastSlash) } else { '' }
+            $cParentPrefix = if ($cLastSlash -gt 0) { $cRel.Substring(0, $cLastSlash + 1) } else { '' }
 
             $canvasContent = Get-CanvasNodeContent -RawText $rawCanvas
             foreach ($fileRef in $canvasContent.Files) {
@@ -1039,7 +1308,7 @@ if ($needContentScan) {
                 }
             }
             foreach ($textRef in $canvasContent.Texts) {
-                Scan-TextLinks -RawText $textRef -SourceRelPath $cRel -SourceRelNoExt '' -ParentParts $cParentParts -RecordLinkFindings $false -TrackNotes $false
+                Scan-TextLinks -RawText $textRef -SourceRelPath $cRel -SourceRelNoExt '' -ParentDir $cParentDir -ParentPrefix $cParentPrefix -RecordLinkFindings $false -TrackNotes $false
             }
         }
     }
@@ -1099,7 +1368,7 @@ if ($needContentScan) {
         }
         foreach ($n in $noteMeta) {
             if ($excludeRoot -contains $n.RelPath.ToLowerInvariant()) { continue }
-            if ($incoming[$n.RelNoExt] -eq 0) {
+            if ($unlinkedNotes.Contains($n.RelNoExt)) {
                 $orphans.Add($n.RelPath)
             }
         }
@@ -1316,7 +1585,10 @@ if ($RequiredFiles.Count -gt 0) {
 
 # 9. Git branch, dirty tree, and remote sync
 $gitCheck = $null
-if (Test-Path -LiteralPath (Join-Path $vaultRoot '.git')) {
+if ($SkipGit) {
+    Write-TextLine '[SKIP] Git check skipped'
+    $gitCheck = [ordered]@{ status = 'SKIP'; isRepo = $false }
+} elseif (Test-Path -LiteralPath (Join-Path $vaultRoot '.git')) {
     $git = Find-Git
     if (-not $git) {
         Write-TextLine '[WARN] Git repository detected, but git executable was not found'

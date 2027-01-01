@@ -3126,6 +3126,173 @@ switch ($Mode) {
         Assert-True ($leftoverZips.Count -eq 0) "Failed backup left partial ZIP behind: $($leftoverZips.Name -join ', ')"
     }
 
+    Register-Test 'VaultHealth: -SkipObsidianJson/-SkipGit, wikilink cache self-link/ambiguity parity, and frontmatter fast paths' {
+        $vault = Join-Path $tempRoot 'vh-perf-parity'
+        Write-Utf8NoBom (Join-Path $vault '.obsidian\broken.json') '{not-valid-json'
+        Write-Utf8NoBom (Join-Path $vault 'Assets\pic.png') 'png-bytes'
+        Write-Utf8NoBom (Join-Path $vault 'FolderA\Dup.md') 'Dup A.'
+        Write-Utf8NoBom (Join-Path $vault 'FolderB\Dup.md') 'Dup B.'
+        Write-Utf8NoBom (Join-Path $vault 'Deep\Sub\Child.md') "![img](../../Assets/pic.png) [Sib](./Sibling.md) [[Dup]]`r`n"
+        Write-Utf8NoBom (Join-Path $vault 'Deep\Sub\Sibling.md') "[[Dup]]`r`n"
+        Write-Utf8NoBom (Join-Path $vault 'OnlySelf.md') "[[OnlySelf]]`r`n"
+        Write-Utf8NoBom (Join-Path $vault 'AAA_SelfFirst.md') "[[AAA_SelfFirst]]`r`n"
+        Write-Utf8NoBom (Join-Path $vault 'ZZZ_Linker.md') "[[AAA_SelfFirst]] [[Deep/Sub/Child]]`r`n"
+        Write-Utf8NoBom (Join-Path $vault 'FmEmpty.md') "---`r`n---`r`nBody`r`n"
+        Write-Utf8NoBom (Join-Path $vault 'FmDots.md') "---`r`nparent: `"[[ZZZ_Linker]]`"`r`n...`r`nBody`r`n"
+        Write-Utf8NoBom (Join-Path $vault 'FmEdge.md') "---`r`nnote: `"a`", [[ZZZ_Linker]], `"b`"`r`nitems:`r`n  - [[ZZZ_Linker]]`r`n---`r`nBody`r`n"
+        Write-Utf8NoBom (Join-Path $vault 'FmUnclosed.md') "---`r`ntitle: unclosed`r`n"
+        if ($hasGit) {
+            [void](Invoke-TestGit @('-C', $vault, 'init', '-b', 'main'))
+        }
+
+        $res = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $vault, '-SkipObsidianJson', '-SkipGit', '-OutputFormat', 'Json')
+        Assert-True ($res.ExitCode -eq 0) "Expected exit 0 with -SkipObsidianJson -SkipGit, got $($res.ExitCode): $($res.Output)"
+        $data = $res.Output | ConvertFrom-Json -ErrorAction Stop
+        Assert-True ($data.checks.obsidianJson.status -eq 'SKIP') "Expected obsidianJson SKIP, got $($data.checks.obsidianJson.status)"
+        Assert-True ($data.checks.git.status -eq 'SKIP') "Expected git SKIP, got $($data.checks.git.status)"
+        Assert-True (@($data.checks.wikilinks.broken).Count -eq 0) "Unexpected broken wikilinks: $($res.Output)"
+        Assert-True (@($data.checks.markdownLinks.broken).Count -eq 0) "Unexpected broken markdown links: $($res.Output)"
+        Assert-True (@($data.checks.unusedAttachments.items).Count -eq 0) 'Relative ../../Assets/pic.png was not tracked as used.'
+        $ambig = @($data.checks.ambiguousWikilinks.items)
+        Assert-True ($ambig.Count -eq 2) "Expected 2 ambiguous [[Dup]] entries (one per source note), got $($ambig.Count)."
+        $orphans = @($data.checks.orphans.items)
+        Assert-True ($orphans -contains 'OnlySelf.md') 'Pure self-linked note OnlySelf.md must remain an orphan.'
+        Assert-True ($orphans -notcontains 'AAA_SelfFirst.md') 'Self-linked note later linked by ZZZ_Linker.md must not be an orphan.'
+        $fmIssues = @($data.checks.frontmatter.issues)
+        Assert-True ($fmIssues.Count -eq 3) "Expected 3 frontmatter issues (2 in FmEdge, 1 unclosed in FmUnclosed), got $($fmIssues.Count): $($res.Output)"
+    }
+
+    Register-Test 'Repair-VaultHealth: lazy shortest-path fallback, duplicate basename guard, and inline code masking parity' {
+        $vault = Join-Path $tempRoot 'repair-perf-parity'
+        $backupDir = Join-Path $tempRoot 'repair-perf-backups'
+        Write-Utf8NoBom (Join-Path $vault 'FolderA\Dup.md') 'Dup A.'
+        Write-Utf8NoBom (Join-Path $vault 'FolderB\Dup.md') 'Dup B.'
+        Write-Utf8NoBom (Join-Path $vault 'Notes\UniqueTarget.md') 'Unique target.'
+        Write-Utf8NoBom (Join-Path $vault 'Deep\Sub\Nested Spaced.md') 'Nested spaced target.'
+        $lfBody = "---`n`tparent: [[UniqueTarget]]`n---`nInline ``[[Old/UniqueTarget]]`` then [[Old/UniqueTarget]] and [[Old/Dup]] and [Doc](Nested Spaced.md).`nPlain ``code`` line.`n"
+        Write-Utf8NoBom (Join-Path $vault 'Entry.md') $lfBody
+
+        $res = Invoke-PsScript -ScriptPath $repairScript -Arguments @('-VaultPath', $vault, '-Apply', '-NoBackup', '-BackupDir', $backupDir, '-OutputFormat', 'Json')
+        Assert-True ($res.ExitCode -eq 0) "Repair failed: $($res.Output)"
+        $after = [System.IO.File]::ReadAllText((Join-Path $vault 'Entry.md'), [System.Text.Encoding]::UTF8)
+        Assert-True ($after.IndexOf("`r") -lt 0) 'LF-only note gained unexpected CR line endings.'
+        Assert-Contains $after '  parent: "[[UniqueTarget]]"'
+        Assert-Contains $after 'Inline `[[Old/UniqueTarget]]` then [[Notes/UniqueTarget]]'
+        Assert-Contains $after 'and [[Old/Dup]]'
+        Assert-Contains $after '[Doc](Nested%20Spaced.md)'
+        Assert-Contains $after 'Plain `code` line.'
+    }
+
+    if ($hasGit) {
+        Register-Test 'GitSync: chunked safety gate (>32 files) handles binary NUL, deletions, and late secret block' {
+            $bare = Join-Path $tempRoot 'sync-chunk.git'
+            $work = Join-Path $tempRoot 'sync-chunk-work'
+            $logPath = Join-Path $tempRoot 'sync-chunk.log'
+            $statusPath = Join-Path $tempRoot 'sync-chunk-status.json'
+            [void](Invoke-TestGit @('init', '--bare', '-b', 'main', $bare))
+            [void](Invoke-TestGit @('clone', $bare, $work))
+            [void](Invoke-TestGit @('-C', $work, 'config', 'user.name', 'Test User'))
+            [void](Invoke-TestGit @('-C', $work, 'config', 'user.email', 'test@example.invalid'))
+            [void](Invoke-TestGit @('-C', $work, 'checkout', '-B', 'main'))
+            Write-Utf8NoBom (Join-Path $work '.gitignore') ".trash/`n"
+            Write-Utf8NoBom (Join-Path $work 'ToDelete.md') 'delete me later'
+            [void](Invoke-TestGit @('-C', $work, 'add', '-A'))
+            [void](Invoke-TestGit @('-C', $work, 'commit', '-m', 'seed'))
+            [void](Invoke-TestGit @('-C', $work, 'push', '-u', 'origin', 'main'))
+
+            Remove-Item -LiteralPath (Join-Path $work 'ToDelete.md') -Force
+            for ($i = 1; $i -le 35; $i++) {
+                Write-Utf8NoBom (Join-Path $work ("Note_{0:D2}.md" -f $i)) "Normal note content $i`r`n"
+            }
+            $binBytes = [byte[]]@(0x89, 0x50, 0x4E, 0x47, 0x00, 0x01, 0x02, 0x03)
+            [System.IO.File]::WriteAllBytes((Join-Path $work 'sample.bin'), $binBytes)
+
+            $rOk = Invoke-PsScript -ScriptPath $syncScript -Arguments @('-VaultPath', $work, '-NoPopup', '-LogPath', $logPath, '-StatusPath', $statusPath)
+            Assert-True ($rOk.ExitCode -eq 0) "Chunked 36-file sync failed: $($rOk.Output)"
+            Assert-Contains $rOk.Output 'Synced vault to GitHub'
+
+            # Now stage 36 files with a secret in the 36th file (past the 32-item chunk boundary)
+            for ($i = 1; $i -le 35; $i++) {
+                Write-Utf8NoBom (Join-Path $work ("Note_{0:D2}.md" -f $i)) "Updated note content $i`r`n"
+            }
+            $lateSecret = ('s' + 'k-live-' + ('Z' * 24))
+            Write-Utf8NoBom (Join-Path $work 'Note_36.md') "token=$lateSecret`r`n"
+            $rBlock = Invoke-PsScript -ScriptPath $syncScript -Arguments @('-VaultPath', $work, '-NoPopup', '-LogPath', $logPath, '-StatusPath', $statusPath)
+            Assert-True ($rBlock.ExitCode -ne 0) 'Expected secret in 36th staged file to be blocked.'
+            Assert-Contains $rBlock.Output 'sk API key'
+            Assert-True ($rBlock.Output.IndexOf($lateSecret, [System.StringComparison]::Ordinal) -lt 0) 'Late secret value leaked to output.'
+            $stagedLeft = (Invoke-TestGit @('-C', $work, 'diff', '--cached', '--name-only')).Output.Trim()
+            Assert-True ($stagedLeft.Length -eq 0) "Expected all 36 files unstaged after late secret block, got: $stagedLeft"
+        }
+    }
+
+    Register-Test 'Common module: ConvertTo-AsciiSafeJson escapes BMP and surrogate pairs cleanly' {
+        Import-Module $commonModuleScript -Force
+        $bmp = 'caf' + [string][char]0x00E9
+        $emoji = [string][char]0xD83D + [string][char]0xDE00
+        $asciiOnly = ConvertTo-AsciiSafeJson -InputObject ([ordered]@{ name = 'plain-ascii' }) -Depth 4
+        Assert-Contains $asciiOnly '"plain-ascii"'
+        $escaped = ConvertTo-AsciiSafeJson -InputObject ([ordered]@{ bmp = $bmp; emoji = $emoji; tail = 'ok' }) -Depth 4
+        for ($i = 0; $i -lt $escaped.Length; $i++) {
+            Assert-True ([int]$escaped[$i] -le 0x7F) "Non-ASCII char left at index $i in: $escaped"
+        }
+        Assert-Contains $escaped 'caf\u00e9'
+        Assert-Contains $escaped '\ud83d\ude00'
+        $roundTrip = $escaped | ConvertFrom-Json -ErrorAction Stop
+        Assert-True ($roundTrip.bmp -ceq $bmp) 'BMP string did not round-trip.'
+        Assert-True ($roundTrip.emoji -ceq $emoji) 'Surrogate-pair emoji did not round-trip.'
+    }
+
+    Register-Test 'ConvertToMarkdown: parallel folder batch preserves deterministic collisions, timeout cleanup, and sorted errors' {
+        $fakeBin = Join-Path $tempRoot 'par-bin'
+        $srcDir = Join-Path $tempRoot 'par-src'
+        $subDir = Join-Path $srcDir 'Sub'
+        $outDir = Join-Path $tempRoot 'par-out'
+        New-Item -ItemType Directory -Force -Path $fakeBin, $srcDir, $subDir | Out-Null
+
+        $shim = @'
+@echo off
+setlocal disabledelayedexpansion
+set "IN=%~1"
+set "OUT=%~3"
+for %%F in ("%IN%") do set "NAME=%%~nxF"
+if /I "%NAME%"=="fail.pdf" (
+    echo partial > "%OUT%"
+    echo bad pdf 1>&2
+    exit /b 3
+)
+if /I "%NAME%"=="slow.pdf" (
+    powershell -NoProfile -Command "Start-Sleep -Seconds 5"
+    echo late > "%OUT%"
+    exit /b 0
+)
+echo OK %IN% > "%OUT%"
+exit /b 0
+'@
+        Write-Utf8NoBom (Join-Path $fakeBin 'markitdown.cmd') ($shim -replace "`r?`n", "`r`n")
+        Write-Utf8NoBom (Join-Path $srcDir 'a_one.pdf') '1'
+        Write-Utf8NoBom (Join-Path $srcDir 'b_two.pdf') '2'
+        Write-Utf8NoBom (Join-Path $srcDir 'dup.pdf') 'root-dup'
+        Write-Utf8NoBom (Join-Path $srcDir 'fail.pdf') 'fail'
+        Write-Utf8NoBom (Join-Path $srcDir 'slow.pdf') 'slow'
+        Write-Utf8NoBom (Join-Path $subDir 'dup.pdf') 'sub-dup'
+
+        $r = Invoke-PsScript -ScriptPath $convertScript -Arguments @('-InputPath', $srcDir, '-OutputDir', $outDir, '-Recursive', '-TimeoutSeconds', '1', '-NoPopup') -EnvOverrides @{ PATH = "$fakeBin;$env:PATH" }
+        Assert-True ($r.ExitCode -eq 1) "Expected exit 1 on partial parallel failure, got $($r.ExitCode): $($r.Output)"
+        Assert-Contains $r.Output '4 succeeded, 2 failed'
+        Assert-True (Test-Path -LiteralPath (Join-Path $outDir 'dup.md') -PathType Leaf) 'Expected deterministic dup.md'
+        Assert-True (Test-Path -LiteralPath (Join-Path $outDir 'dup-1.md') -PathType Leaf) 'Expected deterministic dup-1.md'
+        $dupRootText = Get-Content -LiteralPath (Join-Path $outDir 'dup.md') -Raw -Encoding UTF8
+        $dupSubText = Get-Content -LiteralPath (Join-Path $outDir 'dup-1.md') -Raw -Encoding UTF8
+        Assert-True ($dupRootText.IndexOf('\Sub\dup.pdf', [System.StringComparison]::OrdinalIgnoreCase) -lt 0) "Root dup.pdf should reserve dup.md first, got: $dupRootText"
+        Assert-Contains $dupSubText '\Sub\dup.pdf'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $outDir 'fail.md'))) 'Failed file fail.md was not cleaned up.'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $outDir 'slow.md'))) 'Timed-out file slow.md was not cleaned up.'
+        $failPos = $r.Output.IndexOf('fail.pdf:', [System.StringComparison]::Ordinal)
+        $slowPos = $r.Output.IndexOf('slow.pdf:', [System.StringComparison]::Ordinal)
+        Assert-True ($failPos -ge 0 -and $slowPos -gt $failPos) "Expected deterministic sorted failure order (fail.pdf before slow.pdf): $($r.Output)"
+    }
+
     Register-Test 'All .ps1, .psm1, and .cmd files are pure ASCII and .cmd files use CRLF' {
         $files = Get-ChildItem -Path $repoRoot -Recurse -File | Where-Object { $_.Extension -in '.ps1', '.psm1', '.cmd' }
         Assert-True ($files.Count -gt 0) 'No PowerShell or .cmd files found'

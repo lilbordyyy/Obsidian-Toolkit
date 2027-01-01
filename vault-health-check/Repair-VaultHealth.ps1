@@ -51,7 +51,7 @@ $enginePath = Join-Path $PSHOME $engineName
 if (-not (Test-Path -LiteralPath $enginePath -PathType Leaf)) {
     $enginePath = (Get-Process -Id $PID).Path
 }
-$healthArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $healthScript, '-VaultPath', $vaultRoot, '-OutputFormat', 'Json', '-SkipOrphans')
+$healthArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $healthScript, '-VaultPath', $vaultRoot, '-OutputFormat', 'Json', '-SkipOrphans', '-SkipObsidianJson', '-SkipGit')
 if (-not $CleanAttachments) { $healthArgs += '-SkipAttachments' }
 if (-not $FixFrontmatter) { $healthArgs += '-SkipFrontmatter' }
 if (-not $FixLinks) { $healthArgs += '-SkipLinks' }
@@ -89,6 +89,23 @@ if ($null -eq $health.checks) {
     throw 'Test-VaultHealth.ps1 JSON did not contain checks.'
 }
 
+$rxNone = [System.Text.RegularExpressions.RegexOptions]::None
+$rxFenceOpen = [System.Text.RegularExpressions.Regex]::new('^---[ \t]*$', $rxNone)
+$rxFenceClose = [System.Text.RegularExpressions.Regex]::new('^(?:---|\.\.\.)[ \t]*$', $rxNone)
+$rxLeadingWs = [System.Text.RegularExpressions.Regex]::new('^[ \t]+', $rxNone)
+$rxFencedBacktick = [System.Text.RegularExpressions.Regex]::new('(?ms)^[ \t>]*(`{3,})[^\r\n]*\r?\n.*?^[ \t>]*\1\s*$', $rxNone)
+$rxFencedTilde = [System.Text.RegularExpressions.Regex]::new('(?ms)^[ \t>]*(~{3,})[^\r\n]*\r?\n.*?^[ \t>]*\1\s*$', $rxNone)
+$rxObsidianComment = [System.Text.RegularExpressions.Regex]::new('(?s)%%.*?%%', $rxNone)
+$rxHtmlComment = [System.Text.RegularExpressions.Regex]::new('(?s)<!--.*?-->', $rxNone)
+$rxInlineMulti = [System.Text.RegularExpressions.Regex]::new('(`{2,})[\s\S]*?\1', $rxNone)
+$rxInlineSingle = [System.Text.RegularExpressions.Regex]::new('`[^`\r\n]*`', $rxNone)
+$rxNonNewline = [System.Text.RegularExpressions.Regex]::new('[^\r\n]', $rxNone)
+$rxWikiLink = [System.Text.RegularExpressions.Regex]::new('\[\[([^\]\r\n]+)\]\]', $rxNone)
+$rxMdLink = [System.Text.RegularExpressions.Regex]::new('(?<!\[)(!)?\[[^\[\]\r\n]*\]\((<[^>\r\n]+>|(?:[^()\r\n]|\([^()\r\n]*\))+)\)', $rxNone)
+$rxMdTitleStrip = [System.Text.RegularExpressions.Regex]::new('\s+(?:"[^"]*"|''[^'']*'')$', $rxNone)
+$crLfChars = [char[]]@("`r", "`n")
+$utf8Strict = [System.Text.UTF8Encoding]::new($false, $true)
+
 function Get-RelativePath {
     param([string]$FullPath)
     return $FullPath.Substring($rootPrefix.Length).Replace('\', '/')
@@ -96,43 +113,67 @@ function Get-RelativePath {
 
 function Get-FileText {
     param([string]$Path)
-    return [System.IO.File]::ReadAllText($Path, (New-Object System.Text.UTF8Encoding($false, $true)))
+    return [System.IO.File]::ReadAllText($Path, $utf8Strict)
 }
 
-function Split-PreservedLines {
+function Split-FrontmatterPrefix {
     param([string]$Text)
-    $items = New-Object 'System.Collections.Generic.List[object]'
+    $items = [System.Collections.Generic.List[object]]::new(16)
+    $len = $Text.Length
+    if ($len -lt 3 -or -not $Text.StartsWith('---', [System.StringComparison]::Ordinal)) {
+        return $null
+    }
     $position = 0
-    while ($position -lt $Text.Length) {
+    $closeIndex = -1
+    while ($position -lt $len) {
         $lineStart = $position
-        while ($position -lt $Text.Length -and $Text[$position] -ne "`r" -and $Text[$position] -ne "`n") {
-            $position++
-        }
-        $line = $Text.Substring($lineStart, $position - $lineStart)
-        $ending = ''
-        if ($position -lt $Text.Length) {
-            if ($Text[$position] -eq "`r" -and ($position + 1) -lt $Text.Length -and $Text[$position + 1] -eq "`n") {
+        $nlIdx = $Text.IndexOfAny($crLfChars, $position)
+        if ($nlIdx -lt 0) {
+            $line = $Text.Substring($lineStart)
+            $ending = ''
+            $position = $len
+        } else {
+            $line = $Text.Substring($lineStart, $nlIdx - $lineStart)
+            if ($Text[$nlIdx] -eq "`r" -and ($nlIdx + 1) -lt $len -and $Text[$nlIdx + 1] -eq "`n") {
                 $ending = "`r`n"
-                $position += 2
+                $position = $nlIdx + 2
             } else {
-                $ending = [string]$Text[$position]
-                $position++
+                $ending = [string]$Text[$nlIdx]
+                $position = $nlIdx + 1
             }
         }
+        $lineIdx = $items.Count
+        if ($lineIdx -eq 0 -and -not $rxFenceOpen.IsMatch($line)) {
+            return $null
+        }
         $items.Add([PSCustomObject]@{ Text = $line; Ending = $ending })
+        if ($lineIdx -gt 0 -and $rxFenceClose.IsMatch($line)) {
+            $closeIndex = $lineIdx
+            break
+        }
     }
-    if ($Text.Length -eq 0) {
-        $items.Add([PSCustomObject]@{ Text = ''; Ending = '' })
+    if ($closeIndex -lt 0) {
+        return $null
     }
-    return ,$items
+    return [PSCustomObject]@{
+        Lines      = $items
+        CloseIndex = $closeIndex
+        BodyStart  = $position
+    }
 }
 
 function Join-PreservedLines {
-    param([System.Collections.Generic.List[object]]$Lines)
-    $builder = New-Object System.Text.StringBuilder
+    param(
+        [System.Collections.Generic.List[object]]$Lines,
+        [string]$Tail = ''
+    )
+    $builder = [System.Text.StringBuilder]::new($Tail.Length + 256)
     foreach ($line in $Lines) {
         [void]$builder.Append($line.Text)
         [void]$builder.Append($line.Ending)
+    }
+    if ($Tail.Length -gt 0) {
+        [void]$builder.Append($Tail)
     }
     return $builder.ToString()
 }
@@ -166,7 +207,7 @@ function Repair-WikilinkValue {
         }
     }
 
-    $builder = New-Object System.Text.StringBuilder
+    $builder = [System.Text.StringBuilder]::new($Line.Length + 8)
     $single = $false
     $double = $false
     $expectTokenStart = $true
@@ -270,22 +311,89 @@ function Repair-WikilinkValue {
     return $builder.ToString()
 }
 
+function Invoke-MaskPattern {
+    param(
+        [string]$Text,
+        [System.Text.RegularExpressions.Regex]$Regex,
+        [bool]$SingleLine
+    )
+    $rxMatches = $Regex.Matches($Text)
+    if ($rxMatches.Count -eq 0) { return $Text }
+    $sb = [System.Text.StringBuilder]::new($Text.Length)
+    $pos = 0
+    foreach ($m in $rxMatches) {
+        if ($m.Index -gt $pos) {
+            [void]$sb.Append($Text, $pos, $m.Index - $pos)
+        }
+        if ($SingleLine -or $m.Value.IndexOfAny($crLfChars) -lt 0) {
+            [void]$sb.Append(' ', $m.Length)
+        } else {
+            [void]$sb.Append($rxNonNewline.Replace($m.Value, ' '))
+        }
+        $pos = $m.Index + $m.Length
+    }
+    if ($pos -lt $Text.Length) {
+        [void]$sb.Append($Text, $pos, $Text.Length - $pos)
+    }
+    return $sb.ToString()
+}
+
+function Invoke-MaskInlineSingleOnLinkLines {
+    param([string]$Text)
+    $ord = [System.StringComparison]::Ordinal
+    $len = $Text.Length
+    $spans = [System.Collections.Generic.List[int]]::new(8)
+    $searchPos = 0
+    while ($searchPos -lt $len) {
+        $wIdx = $Text.IndexOf('[[', $searchPos, $ord)
+        $mIdx = $Text.IndexOf('](', $searchPos, $ord)
+        $hit = -1
+        if ($wIdx -ge 0 -and ($mIdx -lt 0 -or $wIdx -lt $mIdx)) { $hit = $wIdx }
+        elseif ($mIdx -ge 0) { $hit = $mIdx }
+        if ($hit -lt 0) { break }
+
+        $lineStart = $Text.LastIndexOfAny($crLfChars, $hit)
+        $lineStart = if ($lineStart -lt 0) { 0 } else { $lineStart + 1 }
+        $lineEnd = $Text.IndexOfAny($crLfChars, $hit)
+        if ($lineEnd -lt 0) { $lineEnd = $len }
+
+        if ($Text.IndexOf('`', $lineStart, $lineEnd - $lineStart) -ge 0) {
+            $spans.Add($lineStart)
+            $spans.Add($lineEnd)
+        }
+        $searchPos = $lineEnd
+    }
+    if ($spans.Count -eq 0) { return $Text }
+    $sb = [System.Text.StringBuilder]::new($len)
+    $pos = 0
+    for ($s = 0; $s -lt $spans.Count; $s += 2) {
+        $lStart = $spans[$s]
+        $lEnd = $spans[$s + 1]
+        if ($lStart -gt $pos) {
+            [void]$sb.Append($Text, $pos, $lStart - $pos)
+        }
+        $lineSlice = $Text.Substring($lStart, $lEnd - $lStart)
+        [void]$sb.Append((Invoke-MaskPattern -Text $lineSlice -Regex $rxInlineSingle -SingleLine $true))
+        $pos = $lEnd
+    }
+    if ($pos -lt $len) {
+        [void]$sb.Append($Text, $pos, $len - $pos)
+    }
+    return $sb.ToString()
+}
+
 function Get-MaskedText {
     param([string]$Text)
+    $ord = [System.StringComparison]::Ordinal
     $masked = $Text
-    $patterns = @(
-        '(?ms)^[ \t>]*(`{3,})[^\r\n]*\r?\n.*?^[ \t>]*\1\s*$',
-        '(?ms)^[ \t>]*(~{3,})[^\r\n]*\r?\n.*?^[ \t>]*\1\s*$',
-        '(?s)%%.*?%%',
-        '(?s)<!--.*?-->',
-        '(`{2,})[\s\S]*?\1',
-        '`[^`\r\n]*`'
-    )
-    foreach ($pattern in $patterns) {
-        $masked = [regex]::Replace($masked, $pattern, {
-            param($match)
-            return [regex]::Replace($match.Value, '[^\r\n]', ' ')
-        })
+    $hasTick = ($masked.IndexOf('`', $ord) -ge 0)
+    if ($hasTick -and $masked.IndexOf('```', $ord) -ge 0) { $masked = Invoke-MaskPattern -Text $masked -Regex $rxFencedBacktick -SingleLine $false }
+    if ($masked.IndexOf('~~~', $ord) -ge 0) { $masked = Invoke-MaskPattern -Text $masked -Regex $rxFencedTilde -SingleLine $false }
+    if ($masked.IndexOf('%%', $ord) -ge 0) { $masked = Invoke-MaskPattern -Text $masked -Regex $rxObsidianComment -SingleLine $false }
+    if ($masked.IndexOf('<!--', $ord) -ge 0) { $masked = Invoke-MaskPattern -Text $masked -Regex $rxHtmlComment -SingleLine $false }
+    if ($hasTick) {
+        if ($masked.IndexOf('``', $ord) -ge 0) { $masked = Invoke-MaskPattern -Text $masked -Regex $rxInlineMulti -SingleLine $false }
+        if ($masked.IndexOf('`', $ord) -ge 0) { $masked = Invoke-MaskInlineSingleOnLinkLines -Text $masked }
     }
     return $masked
 }
@@ -324,71 +432,131 @@ function Get-UniqueNotePath {
     } else {
         $leaf
     }
-    $matched = $null
-    if ($notesByBaseName.TryGetValue($lookup, [ref]$matched) -and $matched.Count -eq 1) {
-        return $matched[0]
+    $matched = ''
+    if ($notesByBaseName.TryGetValue($lookup, [ref]$matched) -and -not [string]::IsNullOrEmpty($matched)) {
+        return $matched
     }
     return $null
 }
 
-$plannedMoves = New-Object 'System.Collections.Generic.List[object]'
-$plannedEdits = New-Object 'System.Collections.Generic.Dictionary[string, object]' ([System.StringComparer]::OrdinalIgnoreCase)
-$fileStack = New-Object 'System.Collections.Generic.Stack[System.IO.DirectoryInfo]'
-$fileStack.Push((New-Object System.IO.DirectoryInfo $vaultRoot))
-$notes = New-Object 'System.Collections.Generic.List[object]'
-$notesByBaseName = New-Object 'System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[string]]' ([System.StringComparer]::OrdinalIgnoreCase)
-$allRelPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-$allFileNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-$allRelSuffixes = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+$plannedMoves = [System.Collections.Generic.List[object]]::new()
+$plannedEdits = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
+$notesByBaseName = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+$allRelPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+$allFileNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+$allRelSuffixes = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+$brokenWikiBySource = @{}
+$ambiguousBySource = @{}
+$brokenMdBySource = @{}
+$affectedLinkSources = New-Object 'System.Collections.Generic.List[string]'
+$affectedLinkSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 if ($FixLinks) {
-    $depthStack = New-Object 'System.Collections.Generic.Stack[int]'
-    $depthStack.Push(0)
-    while ($fileStack.Count -gt 0) {
-        $directory = $fileStack.Pop()
-        $curDepth = $depthStack.Pop()
-        try {
-            foreach ($file in $directory.EnumerateFiles()) {
-                if (Test-IsSymlinkOrJunction -Entry $file) { continue }
-                $rel = Get-RelativePath $file.FullName
-                [void]$allRelPaths.Add($rel)
-                [void]$allFileNames.Add($file.Name)
-                $slashIdx = $rel.IndexOf('/')
-                while ($slashIdx -ge 0) {
-                    [void]$allRelSuffixes.Add($rel.Substring($slashIdx + 1))
-                    $slashIdx = $rel.IndexOf('/', $slashIdx + 1)
-                }
-                if ($file.Extension -ieq '.md') {
-                    $relNoExt = $rel.Substring(0, $rel.Length - 3)
-                    [void]$allRelPaths.Add($relNoExt)
-                    [void]$allFileNames.Add($file.BaseName)
-                    $noExtSlash = $relNoExt.IndexOf('/')
-                    while ($noExtSlash -ge 0) {
-                        [void]$allRelSuffixes.Add($relNoExt.Substring($noExtSlash + 1))
-                        $noExtSlash = $relNoExt.IndexOf('/', $noExtSlash + 1)
+    foreach ($item in @($health.checks.wikilinks.broken)) {
+        $src = [string]$item.source
+        if (-not $brokenWikiBySource.ContainsKey($src)) {
+            $brokenWikiBySource[$src] = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+        }
+        [void]$brokenWikiBySource[$src].Add([string]$item.link)
+        if ($affectedLinkSet.Add($src)) { $affectedLinkSources.Add($src) }
+    }
+    foreach ($item in @($health.checks.ambiguousWikilinks.items)) {
+        $src = [string]$item.source
+        if (-not $ambiguousBySource.ContainsKey($src)) {
+            $ambiguousBySource[$src] = New-Object 'System.Collections.Generic.List[object]'
+        }
+        $ambiguousBySource[$src].Add($item)
+        if ($affectedLinkSet.Add($src)) { $affectedLinkSources.Add($src) }
+    }
+    foreach ($item in @($health.checks.markdownLinks.broken)) {
+        $src = [string]$item.source
+        if (-not $brokenMdBySource.ContainsKey($src)) {
+            $brokenMdBySource[$src] = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+        }
+        [void]$brokenMdBySource[$src].Add([string]$item.raw)
+        if ($affectedLinkSet.Add($src)) { $affectedLinkSources.Add($src) }
+    }
+
+    $needWikiIndex = ($brokenWikiBySource.Count -gt 0)
+    $script:mdFallbackIndexBuilt = $false
+    function Initialize-MdFallbackIndex {
+        if ($script:mdFallbackIndexBuilt) { return }
+        $script:mdFallbackIndexBuilt = $true
+        $fStack = New-Object 'System.Collections.Generic.Stack[System.IO.DirectoryInfo]'
+        $dStack = New-Object 'System.Collections.Generic.Stack[int]'
+        $fStack.Push((New-Object System.IO.DirectoryInfo $vaultRoot))
+        $dStack.Push(0)
+        $repAttr = [System.IO.FileAttributes]::ReparsePoint
+        $pLen = $rootPrefix.Length
+        while ($fStack.Count -gt 0) {
+            $dir = $fStack.Pop()
+            $dep = $dStack.Pop()
+            try {
+                foreach ($file in $dir.EnumerateFiles()) {
+                    if (($file.Attributes -band $repAttr) -ne 0 -and (Test-IsSymlinkOrJunction -Entry $file)) { continue }
+                    $rel = $file.FullName.Substring($pLen).Replace('\', '/')
+                    [void]$allRelPaths.Add($rel)
+                    [void]$allFileNames.Add($file.Name)
+                    $slashIdx = $rel.IndexOf('/')
+                    while ($slashIdx -ge 0) {
+                        [void]$allRelSuffixes.Add($rel.Substring($slashIdx + 1))
+                        $slashIdx = $rel.IndexOf('/', $slashIdx + 1)
                     }
-                    $notes.Add([PSCustomObject]@{
-                        FullPath = $file.FullName
-                        Relative = $rel
-                        BaseName = $file.BaseName
-                    })
-                    $baseList = $null
-                    if (-not $notesByBaseName.TryGetValue($file.BaseName, [ref]$baseList)) {
-                        $baseList = New-Object 'System.Collections.Generic.List[string]'
-                        $notesByBaseName[$file.BaseName] = $baseList
+                    if ($file.Extension -ieq '.md') {
+                        $relNoExt = $rel.Substring(0, $rel.Length - 3)
+                        [void]$allRelPaths.Add($relNoExt)
+                        [void]$allFileNames.Add($file.BaseName)
+                        $noExtSlash = $relNoExt.IndexOf('/')
+                        while ($noExtSlash -ge 0) {
+                            [void]$allRelSuffixes.Add($relNoExt.Substring($noExtSlash + 1))
+                            $noExtSlash = $relNoExt.IndexOf('/', $noExtSlash + 1)
+                        }
                     }
-                    $baseList.Add($rel)
                 }
-            }
-        } catch {}
-        if ($curDepth -ge 64) { continue }
-        try {
-            foreach ($child in $directory.EnumerateDirectories()) {
-                if ($child.Name -ieq '.git' -or $child.Name -ieq '.trash' -or $child.Name -ieq '.obsidian') { continue }
-                if (Test-IsSymlinkOrJunction -Entry $child) { continue }
-                $fileStack.Push($child)
-                $depthStack.Push($curDepth + 1)
-            }
-        } catch {}
+            } catch {}
+            if ($dep -ge 64) { continue }
+            try {
+                foreach ($child in $dir.EnumerateDirectories()) {
+                    if ($child.Name -ieq '.git' -or $child.Name -ieq '.trash' -or $child.Name -ieq '.obsidian') { continue }
+                    if (($child.Attributes -band $repAttr) -ne 0 -and (Test-IsSymlinkOrJunction -Entry $child)) { continue }
+                    $fStack.Push($child)
+                    $dStack.Push($dep + 1)
+                }
+            } catch {}
+        }
+    }
+
+    if ($needWikiIndex) {
+        $fileStack = [System.Collections.Generic.Stack[System.IO.DirectoryInfo]]::new()
+        $depthStack = [System.Collections.Generic.Stack[int]]::new()
+        $fileStack.Push([System.IO.DirectoryInfo]::new($vaultRoot))
+        $depthStack.Push(0)
+        $reparseAttr = [System.IO.FileAttributes]::ReparsePoint
+        $prefixLen = $rootPrefix.Length
+        while ($fileStack.Count -gt 0) {
+            $directory = $fileStack.Pop()
+            $curDepth = $depthStack.Pop()
+            try {
+                foreach ($file in $directory.EnumerateFiles('*.md')) {
+                    if (($file.Attributes -band $reparseAttr) -ne 0 -and (Test-IsSymlinkOrJunction -Entry $file)) { continue }
+                    $baseName = $file.BaseName
+                    if ($notesByBaseName.ContainsKey($baseName)) {
+                        $notesByBaseName[$baseName] = ''
+                    } else {
+                        $notesByBaseName[$baseName] = $file.FullName.Substring($prefixLen).Replace('\', '/')
+                    }
+                }
+            } catch {}
+            if ($curDepth -ge 64) { continue }
+            try {
+                foreach ($child in $directory.EnumerateDirectories()) {
+                    if ($child.Name -ieq '.git' -or $child.Name -ieq '.trash' -or $child.Name -ieq '.obsidian') { continue }
+                    if (($child.Attributes -band $reparseAttr) -ne 0 -and (Test-IsSymlinkOrJunction -Entry $child)) { continue }
+                    $fileStack.Push($child)
+                    $depthStack.Push($curDepth + 1)
+                }
+            } catch {}
+        }
     }
 }
 
@@ -405,76 +573,52 @@ if ($FixFrontmatter) {
         $issuesByPath[$key][$lineNum].Add([string]$issue.reason)
     }
     foreach ($relative in $issuesByPath.Keys) {
-        $fullPath = Join-Path $vaultRoot ($relative.Replace('/', '\'))
-        if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) { continue }
+        $fullPath = $rootPrefix + $relative.Replace('/', '\')
+        if (-not [System.IO.File]::Exists($fullPath)) { continue }
         $original = Get-FileText $fullPath
-        $lines = Split-PreservedLines $original
-        if ($lines.Count -lt 2 -or $lines[0].Text -notmatch '^---[ \t]*$') { continue }
-        $close = -1
-        for ($i = 1; $i -lt $lines.Count; $i++) {
-            if ($lines[$i].Text -match '^(?:---|\.\.\.)[ \t]*$') { $close = $i; break }
-        }
-        if ($close -lt 0) { continue }
+        $fmData = Split-FrontmatterPrefix $original
+        if ($null -eq $fmData) { continue }
+        $lines = $fmData.Lines
+        $close = $fmData.CloseIndex
         foreach ($lineNumber in $issuesByPath[$relative].Keys) {
             $lineIndex = [int]$lineNumber - 1
             if ($lineIndex -le 0 -or $lineIndex -ge $close) { continue }
             $line = [string]$lines[$lineIndex].Text
             $reasons = @($issuesByPath[$relative][$lineNumber])
             if ($reasons -contains 'tab indentation') {
-                $line = [regex]::Replace($line, '^[ \t]+', {
-                    param($match)
-                    return $match.Value.Replace("`t", '  ')
-                })
+                $wsMatch = $rxLeadingWs.Match($line)
+                if ($wsMatch.Success -and $wsMatch.Value.IndexOf("`t") -ge 0) {
+                    $line = $wsMatch.Value.Replace("`t", '  ') + $line.Substring($wsMatch.Length)
+                }
             }
             if ($reasons -contains 'unquoted bare wikilink value') {
                 $line = Repair-WikilinkValue -Line $line
             }
             $lines[$lineIndex].Text = $line
         }
-        $updated = Join-PreservedLines $lines
+        $tail = if ($fmData.BodyStart -lt $original.Length) { $original.Substring($fmData.BodyStart) } else { '' }
+        $updated = Join-PreservedLines -Lines $lines -Tail $tail
         if ($updated -cne $original) {
             $plannedEdits[$fullPath] = [PSCustomObject]@{ Relative = $relative; Original = $original; Updated = $updated; Kind = 'frontmatter' }
         }
     }
 }
 
-if ($FixLinks) {
-    $brokenWikiBySource = @{}
-    foreach ($item in @($health.checks.wikilinks.broken)) {
-        $src = [string]$item.source
-        if (-not $brokenWikiBySource.ContainsKey($src)) {
-            $brokenWikiBySource[$src] = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
-        }
-        [void]$brokenWikiBySource[$src].Add([string]$item.link)
-    }
-    $ambiguousBySource = @{}
-    foreach ($item in @($health.checks.ambiguousWikilinks.items)) {
-        $src = [string]$item.source
-        if (-not $ambiguousBySource.ContainsKey($src)) {
-            $ambiguousBySource[$src] = New-Object 'System.Collections.Generic.List[object]'
-        }
-        $ambiguousBySource[$src].Add($item)
-    }
-    $brokenMdBySource = @{}
-    foreach ($item in @($health.checks.markdownLinks.broken)) {
-        $src = [string]$item.source
-        if (-not $brokenMdBySource.ContainsKey($src)) {
-            $brokenMdBySource[$src] = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
-        }
-        [void]$brokenMdBySource[$src].Add([string]$item.raw)
-    }
-
-    foreach ($note in $notes) {
-        $relative = $note.Relative
+if ($FixLinks -and $affectedLinkSources.Count -gt 0) {
+    $reparseAttr = [System.IO.FileAttributes]::ReparsePoint
+    foreach ($relative in $affectedLinkSources) {
         $hasWiki = $brokenWikiBySource.ContainsKey($relative) -or $ambiguousBySource.ContainsKey($relative)
         $hasMd = $brokenMdBySource.ContainsKey($relative)
         if (-not $hasWiki -and -not $hasMd) { continue }
-        $fullPath = $note.FullPath
+        $fullPath = $rootPrefix + $relative.Replace('/', '\')
+        if (-not [System.IO.File]::Exists($fullPath)) { continue }
+        $fileInfo = [System.IO.FileInfo]::new($fullPath)
+        if (($fileInfo.Attributes -band $reparseAttr) -ne 0 -and (Test-IsSymlinkOrJunction -Entry $fileInfo)) { continue }
         $original = if ($plannedEdits.ContainsKey($fullPath)) { $plannedEdits[$fullPath].Updated } else { Get-FileText $fullPath }
         $masked = Get-MaskedText $original
-        $replacements = New-Object 'System.Collections.Generic.List[object]'
+        $replacements = [System.Collections.Generic.List[object]]::new()
         if ($hasWiki) {
-            foreach ($match in [regex]::Matches($masked, '\[\[([^\]\r\n]+)\]\]')) {
+            foreach ($match in $rxWikiLink.Matches($masked)) {
                 $body = $match.Groups[1].Value.Trim()
                 $parts = Split-Wikilink $body
                 $candidate = $null
@@ -526,11 +670,15 @@ if ($FixLinks) {
         }
         if ($hasMd) {
             $brokenRawSet = $brokenMdBySource[$relative]
-            foreach ($match in [regex]::Matches($masked, '(?<!\[)(!)?\[[^\[\]\r\n]*\]\((<[^>\r\n]+>|(?:[^()\r\n]|\([^()\r\n]*\))+)\)')) {
+            foreach ($match in $rxMdLink.Matches($masked)) {
                 if (-not $brokenRawSet.Contains($match.Value)) { continue }
                 $inner = $match.Groups[2].Value.Trim()
                 if ($inner.StartsWith('<', [System.StringComparison]::Ordinal)) { continue }
-                $destination = ($inner -replace '\s+(?:"[^"]*"|''[^'']*'')$', '').Trim()
+                $destination = if ($inner.IndexOf('"') -ge 0 -or $inner.IndexOf("'") -ge 0) {
+                    $rxMdTitleStrip.Replace($inner, '').Trim()
+                } else {
+                    $inner
+                }
                 if ($destination.IndexOf(' ', [System.StringComparison]::Ordinal) -lt 0) { continue }
                 $destPathOnly = $destination
                 $fragIdx = $destPathOnly.IndexOf('#')
@@ -538,9 +686,13 @@ if ($FixLinks) {
                     $destPathOnly = $destPathOnly.Substring(0, $fragIdx)
                 }
                 if ([string]::IsNullOrWhiteSpace($destPathOnly)) { continue }
-                try {
-                    $decoded = [System.Uri]::UnescapeDataString($destPathOnly).Replace('\', '/')
-                } catch {
+                if ($destPathOnly.IndexOf('%') -ge 0) {
+                    try {
+                        $decoded = [System.Uri]::UnescapeDataString($destPathOnly).Replace('\', '/')
+                    } catch {
+                        $decoded = $destPathOnly.Replace('\', '/')
+                    }
+                } else {
                     $decoded = $destPathOnly.Replace('\', '/')
                 }
                 $parent = [System.IO.Path]::GetDirectoryName($fullPath)
@@ -559,7 +711,7 @@ if ($FixLinks) {
                         @($targetCandidate, ($targetCandidate + '.md'))
                     }
                     foreach ($candidatePath in $candidatePaths) {
-                        if (Test-Path -LiteralPath $candidatePath -PathType Leaf) {
+                        if ([System.IO.File]::Exists($candidatePath)) {
                             $targetFull = [System.IO.Path]::GetFullPath($candidatePath)
                             if ($targetFull.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
                                 $targetExists = $true
@@ -570,6 +722,7 @@ if ($FixLinks) {
                     if ($targetExists) { break }
                 }
                 if (-not $targetExists -and -not $decoded.StartsWith('/', [System.StringComparison]::Ordinal) -and -not $decoded.StartsWith('./', [System.StringComparison]::Ordinal) -and -not $decoded.StartsWith('../', [System.StringComparison]::Ordinal)) {
+                    Initialize-MdFallbackIndex
                     if ($allRelPaths.Contains($decoded) -or $allFileNames.Contains($decoded) -or $allRelSuffixes.Contains($decoded)) {
                         $targetExists = $true
                     }
@@ -629,17 +782,68 @@ if ($CleanAttachments) {
 
 function Write-LineDiff {
     param([string]$Relative, [string]$Before, [string]$After)
-    $oldLines = @($Before -split "\r\n|\n|\r")
-    $newLines = @($After -split "\r\n|\n|\r")
+    if ($Before -ceq $After) { return }
+    $bLen = $Before.Length
+    $aLen = $After.Length
+    $minLen = [Math]::Min($bLen, $aLen)
+    $diffStart = 0
+    while (($diffStart + 256) -le $minLen -and [string]::CompareOrdinal($Before, $diffStart, $After, $diffStart, 256) -eq 0) {
+        $diffStart += 256
+    }
+    while ($diffStart -lt $minLen -and $Before[$diffStart] -eq $After[$diffStart]) {
+        $diffStart++
+    }
+    if ($diffStart -gt 0 -and $diffStart -lt $bLen -and $Before[$diffStart - 1] -eq "`r" -and $Before[$diffStart] -eq "`n") {
+        $diffStart--
+    }
+    while ($diffStart -gt 0 -and $Before[$diffStart - 1] -ne "`n" -and $Before[$diffStart - 1] -ne "`r") {
+        $diffStart--
+    }
+
+    $bEnd = $bLen
+    $aEnd = $aLen
+    while (($bEnd - $diffStart) -ge 256 -and ($aEnd - $diffStart) -ge 256 -and [string]::CompareOrdinal($Before, $bEnd - 256, $After, $aEnd - 256, 256) -eq 0) {
+        $bEnd -= 256
+        $aEnd -= 256
+    }
+    while ($bEnd -gt $diffStart -and $aEnd -gt $diffStart -and $Before[$bEnd - 1] -eq $After[$aEnd - 1]) {
+        $bEnd--
+        $aEnd--
+    }
+    if ($bEnd -gt $diffStart -and $bEnd -lt $bLen -and $Before[$bEnd - 1] -eq "`r" -and $Before[$bEnd] -eq "`n") {
+        $bEnd--
+    }
+    if ($aEnd -gt $diffStart -and $aEnd -lt $aLen -and $After[$aEnd - 1] -eq "`r" -and $After[$aEnd] -eq "`n") {
+        $aEnd--
+    }
+    while ($bEnd -lt $bLen -and $Before[$bEnd] -ne "`r" -and $Before[$bEnd] -ne "`n") {
+        $bEnd++
+    }
+    while ($aEnd -lt $aLen -and $After[$aEnd] -ne "`r" -and $After[$aEnd] -ne "`n") {
+        $aEnd++
+    }
+
+    $oldLines = @($Before.Substring($diffStart, $bEnd - $diffStart) -split "\r\n|\n|\r")
+    $newLines = @($After.Substring($diffStart, $aEnd - $diffStart) -split "\r\n|\n|\r")
     $count = [Math]::Max($oldLines.Count, $newLines.Count)
+    $diffBuf = [System.Text.StringBuilder]::new()
     for ($index = 0; $index -lt $count; $index++) {
         $oldLine = if ($index -lt $oldLines.Count) { [string]$oldLines[$index] } else { $null }
         $newLine = if ($index -lt $newLines.Count) { [string]$newLines[$index] } else { $null }
         if ($oldLine -cne $newLine) {
-            if ($null -ne $oldLine) { Write-Host "- $oldLine" }
-            if ($null -ne $newLine) { Write-Host "+ $newLine" }
+            if ($null -ne $oldLine) {
+                if ($diffBuf.Length -gt 0) { [void]$diffBuf.AppendLine() }
+                [void]$diffBuf.Append('- ')
+                [void]$diffBuf.Append($oldLine)
+            }
+            if ($null -ne $newLine) {
+                if ($diffBuf.Length -gt 0) { [void]$diffBuf.AppendLine() }
+                [void]$diffBuf.Append('+ ')
+                [void]$diffBuf.Append($newLine)
+            }
         }
     }
+    if ($diffBuf.Length -gt 0) { Write-Host $diffBuf.ToString() }
 }
 
 $reclaimBytes = [int64]0
@@ -699,6 +903,7 @@ if ($Apply -and $plannedCount -gt 0) {
             $zipDepthStack = New-Object 'System.Collections.Generic.Stack[int]'
             $zipStack.Push((New-Object System.IO.DirectoryInfo $vaultRoot))
             $zipDepthStack.Push(0)
+            $zipReparseAttr = [System.IO.FileAttributes]::ReparsePoint
             while ($zipStack.Count -gt 0) {
                 $current = $zipStack.Pop()
                 $zipDepth = $zipDepthStack.Pop()
@@ -709,7 +914,7 @@ if ($Apply -and $plannedCount -gt 0) {
                     $dirFiles = @()
                 }
                 foreach ($file in $dirFiles) {
-                    if (Test-IsSymlinkOrJunction -Entry $file) { continue }
+                    if (($file.Attributes -band $zipReparseAttr) -ne 0 -and (Test-IsSymlinkOrJunction -Entry $file)) { continue }
                     $entryName = $file.FullName.Substring($rootPrefix.Length).Replace('\', '/')
                     $srcStream = $null
                     $entryStream = $null
@@ -751,7 +956,7 @@ if ($Apply -and $plannedCount -gt 0) {
                 try {
                     foreach ($child in $current.EnumerateDirectories()) {
                         if ($child.Name -ieq '.git') { continue }
-                        if (Test-IsSymlinkOrJunction -Entry $child) { continue }
+                        if (($child.Attributes -band $zipReparseAttr) -ne 0 -and (Test-IsSymlinkOrJunction -Entry $child)) { continue }
                         $zipStack.Push($child)
                         $zipDepthStack.Push($zipDepth + 1)
                     }
