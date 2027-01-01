@@ -32,7 +32,10 @@ $rootPrefix = if ($vaultRoot.EndsWith('\')) { $vaultRoot } else { $vaultRoot + '
 if ([string]::IsNullOrWhiteSpace($BackupDir)) {
     throw 'BackupDir cannot be empty.'
 }
-$backupFullPath = [System.IO.Path]::GetFullPath($BackupDir.Trim().Trim('"', "'"))
+$backupFullPath = Get-NormalizedLocalPath -Path $BackupDir
+if ([string]::IsNullOrWhiteSpace($backupFullPath)) {
+    throw 'BackupDir cannot be empty.'
+}
 $vaultFullWithSep = if ($vaultRoot.EndsWith('\')) { $vaultRoot } else { $vaultRoot + '\' }
 if ($backupFullPath.Equals($vaultRoot, [System.StringComparison]::OrdinalIgnoreCase) -or
     $backupFullPath.StartsWith($vaultFullWithSep, [System.StringComparison]::OrdinalIgnoreCase)) {

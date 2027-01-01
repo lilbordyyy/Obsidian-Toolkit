@@ -163,12 +163,9 @@ try {
 
     $resolvedOutputDir = ''
     if (-not [string]::IsNullOrWhiteSpace($OutputDir)) {
-        $cleanOutputDir = Format-NormalizedPath -RawPath $OutputDir
+        $cleanOutputDir = Get-NormalizedLocalPath -Path $OutputDir
         if ([string]::IsNullOrWhiteSpace($cleanOutputDir)) {
             throw 'OutputDir cannot be empty.'
-        }
-        if (-not [System.IO.Path]::IsPathRooted($cleanOutputDir)) {
-            $cleanOutputDir = [System.IO.Path]::GetFullPath((Join-Path (Get-Location).ProviderPath $cleanOutputDir))
         }
         if (Test-Path -LiteralPath $cleanOutputDir -PathType Leaf) {
             throw "OutputDir is a file, expected a directory: $cleanOutputDir"

@@ -384,8 +384,8 @@ try {
 }
 
 $cleanVault = Format-NormalizedPath -RawPath $VaultPath
-if ($BackupDir) {
-    $BackupDir = $BackupDir.Trim().Trim('"', "'")
+if (-not [string]::IsNullOrWhiteSpace($BackupDir)) {
+    $BackupDir = Get-NormalizedLocalPath -Path $BackupDir
 }
 if (-not (Test-Path -LiteralPath $cleanVault -PathType Container)) {
     Exit-WithEarlyError "Vault path not found: $cleanVault"
@@ -393,14 +393,9 @@ if (-not (Test-Path -LiteralPath $cleanVault -PathType Container)) {
 
 $resolvedReportPath = $null
 if ($ReportPath) {
-    $cleanReport = $ReportPath.Trim().Trim('"', "'")
-    if ([string]::IsNullOrWhiteSpace($cleanReport)) {
+    $resolvedReportPath = Get-NormalizedLocalPath -Path $ReportPath
+    if ([string]::IsNullOrWhiteSpace($resolvedReportPath)) {
         Exit-WithEarlyError 'Report path cannot be empty.'
-    }
-    if ([System.IO.Path]::IsPathRooted($cleanReport)) {
-        $resolvedReportPath = [System.IO.Path]::GetFullPath($cleanReport)
-    } else {
-        $resolvedReportPath = [System.IO.Path]::GetFullPath((Join-Path (Get-Location).ProviderPath $cleanReport))
     }
     if (Test-Path -LiteralPath $resolvedReportPath -PathType Container) {
         Exit-WithEarlyError "Report path is a directory: $resolvedReportPath"
@@ -417,7 +412,7 @@ Write-TextLine "=== Vault Health Check ($runTimestamp) ==="
 $syncHealth = $null
 $syncStatusIsExplicit = -not [string]::IsNullOrWhiteSpace($SyncStatusPath)
 if ($syncStatusIsExplicit) {
-    $resolvedSyncStatusPath = $SyncStatusPath
+    $resolvedSyncStatusPath = Get-NormalizedLocalPath -Path $SyncStatusPath
 } elseif (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
     $resolvedSyncStatusPath = Join-Path $env:LOCALAPPDATA 'ObsidianVaultGitSync\status.json'
 } else {

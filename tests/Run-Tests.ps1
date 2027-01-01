@@ -2884,6 +2884,141 @@ Write-Output "MOCK_RECURSIVE=$($Recursive.IsPresent)"
         Assert-Contains (Get-Content -LiteralPath $reportPath -Raw -Encoding UTF8) '# Vault Health Report'
     }
 
+    if ($hasGit) {
+        Register-Test 'Relative paths: resolve against PowerShell location when .NET CurrentDirectory differs' {
+            $otherBaseDir = Join-Path $tempRoot 'relpath-dotnet-cwd'
+            $cwdDir = Join-Path $tempRoot 'relpath-ps-cwd [1]'
+            $syncVault = Join-Path $tempRoot 'relpath-sync-vault'
+            $syncRemote = Join-Path $tempRoot 'relpath-sync-remote.git'
+            $initVault = Join-Path $tempRoot 'relpath-init-vault'
+            $repairVault = Join-Path $tempRoot 'relpath-repair-vault'
+            $outsideBackupDir = Join-Path $tempRoot 'relpath-outside-backups'
+            $regKey = 'HKCU:\Software\ObsidianToolsTests\RelPath_' + [guid]::NewGuid().ToString('N')
+            New-Item -ItemType Directory -Force -Path $otherBaseDir, $cwdDir, $syncVault, $initVault, $repairVault | Out-Null
+
+            [void](Invoke-TestGit @('init', '--bare', '-b', 'main', $syncRemote))
+            [void](Invoke-TestGit @('-C', $syncVault, 'init', '-b', 'main'))
+            [void](Invoke-TestGit @('-C', $syncVault, 'config', 'user.name', 'Test User'))
+            [void](Invoke-TestGit @('-C', $syncVault, 'config', 'user.email', 'test@example.invalid'))
+            [void](Invoke-TestGit @('-C', $syncVault, 'remote', 'add', 'origin', $syncRemote))
+            Write-Utf8NoBom (Join-Path $syncVault '.gitignore') ".trash/`n"
+            Write-Utf8NoBom (Join-Path $syncVault 'Note.md') 'relative sync test'
+
+            Write-Utf8NoBom (Join-Path $repairVault 'Topic.md') 'Topic.'
+            Write-Utf8NoBom (Join-Path $repairVault 'Meta.md') "---`r`nparent: [[Topic]]`r`n---`r`nBody`r`n"
+
+            $settingsJson = [PSCustomObject]@{
+                vaults = [ordered]@{
+                    v1 = [PSCustomObject]@{ path = $repairVault; ts = 100; open = $true }
+                }
+            } | ConvertTo-Json -Depth 5 -Compress
+            Write-Utf8NoBom (Join-Path $cwdDir 'obsidian.json') $settingsJson
+
+            $runner = Join-Path $tempRoot 'run-relpaths.ps1'
+            $runnerCode = @'
+param(
+    [string]$OtherBaseDir,
+    [string]$CwdDir,
+    [string]$Mode,
+    [string]$TargetScript,
+    [string]$CommonModule,
+    [string]$VaultPath,
+    [string]$RegistryPath
+)
+$ErrorActionPreference = 'Stop'
+[System.Environment]::CurrentDirectory = $OtherBaseDir
+Set-Location -LiteralPath $CwdDir
+switch ($Mode) {
+    'config' {
+        $global:LASTEXITCODE = 0
+        & $TargetScript config set branch dev -ConfigPath '.\cfg\my-cfg.json'
+        if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $global:LASTEXITCODE = 0
+        & $TargetScript config show -ConfigPath '.\cfg\my-cfg.json'
+        exit $(if ($null -ne $LASTEXITCODE) { $LASTEXITCODE } else { 0 })
+    }
+    'sync' {
+        & $TargetScript -VaultPath $VaultPath -LogPath '.\sync-out\sync.log' -StatusPath '.\sync-out\status.json' -NoPopup
+        exit 0
+    }
+    'init' {
+        & $TargetScript -VaultPath $VaultPath -UserName 'Test User' -UserEmail 'test@example.invalid' -NonInteractive -SkipInitialSync -LogPath '.\init-out\init.log'
+        exit 0
+    }
+    'repair-inside' {
+        & $TargetScript -VaultPath '.' -BackupDir '.\backups' -OutputFormat Json
+        exit 0
+    }
+    'repair-outside' {
+        & $TargetScript -VaultPath '.' -Apply -FixFrontmatter -BackupDir '..\relpath-outside-backups' -OutputFormat Json
+        exit 0
+    }
+    'shim' {
+        $global:LASTEXITCODE = 0
+        & $TargetScript install-shim -BinDir '.\rel-bin' -RegistryPath $RegistryPath
+        if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $global:LASTEXITCODE = 0
+        & $TargetScript uninstall-shim -BinDir '.\rel-bin' -RegistryPath $RegistryPath
+        exit $(if ($null -ne $LASTEXITCODE) { $LASTEXITCODE } else { 0 })
+    }
+    'discover' {
+        Import-Module $CommonModule -Force
+        $found = @(Get-DiscoveredVaults -SettingsPath '.\obsidian.json')
+        Write-Output "FOUND_COUNT=$($found.Count)"
+        exit 0
+    }
+}
+'@
+            Write-Utf8NoBom $runner $runnerCode
+
+            try {
+                # 1. CLI config set/show with relative -ConfigPath
+                $rCfg = Invoke-PsScript -ScriptPath $runner -Arguments @('-OtherBaseDir', $otherBaseDir, '-CwdDir', $cwdDir, '-Mode', 'config', '-TargetScript', $cliScript)
+                Assert-True ($rCfg.ExitCode -eq 0) "Relative -ConfigPath failed: $($rCfg.Output)"
+                Assert-True (Test-Path -LiteralPath (Join-Path $cwdDir 'cfg\my-cfg.json') -PathType Leaf) 'Config file was not written under PowerShell location.'
+                Assert-True (-not (Test-Path -LiteralPath (Join-Path $otherBaseDir 'cfg'))) 'Config file leaked into .NET CurrentDirectory.'
+                Assert-True ($rCfg.Output -match '"branch"\s*:\s*"dev"') "Config show did not return branch=dev: $($rCfg.Output)"
+
+                # 2. sync-vault-github with relative -LogPath and -StatusPath
+                $rSync = Invoke-PsScript -ScriptPath $runner -Arguments @('-OtherBaseDir', $otherBaseDir, '-CwdDir', $cwdDir, '-Mode', 'sync', '-TargetScript', $syncScript, '-VaultPath', $syncVault)
+                Assert-True ($rSync.ExitCode -eq 0) "Relative sync LogPath/StatusPath failed: $($rSync.Output)"
+                Assert-True (Test-Path -LiteralPath (Join-Path $cwdDir 'sync-out\sync.log') -PathType Leaf) 'Sync log was not written under PowerShell location.'
+                Assert-True (Test-Path -LiteralPath (Join-Path $cwdDir 'sync-out\status.json') -PathType Leaf) 'Sync status was not written under PowerShell location.'
+                Assert-True (-not (Test-Path -LiteralPath (Join-Path $syncVault 'sync-out'))) 'Relative LogPath/StatusPath polluted the vault after Push-Location.'
+                Assert-True (-not (Test-Path -LiteralPath (Join-Path $otherBaseDir 'sync-out'))) 'Relative LogPath/StatusPath leaked into .NET CurrentDirectory.'
+
+                # 3. Initialize-VaultGit with relative -LogPath
+                $rInit = Invoke-PsScript -ScriptPath $runner -Arguments @('-OtherBaseDir', $otherBaseDir, '-CwdDir', $cwdDir, '-Mode', 'init', '-TargetScript', $initializeVaultGitScript, '-VaultPath', $initVault)
+                Assert-True ($rInit.ExitCode -eq 0) "Relative init LogPath failed: $($rInit.Output)"
+                Assert-True (Test-Path -LiteralPath (Join-Path $cwdDir 'init-out\init.log') -PathType Leaf) 'Init log was not written under PowerShell location.'
+                Assert-True (-not (Test-Path -LiteralPath (Join-Path $otherBaseDir 'init-out'))) 'Init log leaked into .NET CurrentDirectory.'
+
+                # 4. Repair-VaultHealth rejects relative -BackupDir inside vault and writes outside relative -BackupDir to PowerShell location
+                $rRepIn = Invoke-PsScript -ScriptPath $runner -Arguments @('-OtherBaseDir', $otherBaseDir, '-CwdDir', $repairVault, '-Mode', 'repair-inside', '-TargetScript', $repairScript)
+                Assert-True ($rRepIn.ExitCode -ne 0) "Relative BackupDir inside vault was not rejected: $($rRepIn.Output)"
+                Assert-Contains $rRepIn.Output 'outside the vault'
+
+                $rRepOut = Invoke-PsScript -ScriptPath $runner -Arguments @('-OtherBaseDir', $otherBaseDir, '-CwdDir', $repairVault, '-Mode', 'repair-outside', '-TargetScript', $repairScript)
+                Assert-True ($rRepOut.ExitCode -eq 0) "Relative outside BackupDir failed: $($rRepOut.Output)"
+                $repJson = $rRepOut.Output | ConvertFrom-Json -ErrorAction Stop
+                Assert-True ($repJson.backupArchive.StartsWith($outsideBackupDir, [System.StringComparison]::OrdinalIgnoreCase)) "Backup archive wrote to wrong directory: $($repJson.backupArchive)"
+
+                # 5. CLI shim with relative -BinDir
+                $rShim = Invoke-PsScript -ScriptPath $runner -Arguments @('-OtherBaseDir', $otherBaseDir, '-CwdDir', $cwdDir, '-Mode', 'shim', '-TargetScript', $cliScript, '-RegistryPath', $regKey)
+                Assert-True ($rShim.ExitCode -eq 0) "Relative -BinDir shim install/uninstall failed: $($rShim.Output)"
+                Assert-Contains $rShim.Output (Join-Path $cwdDir 'rel-bin\otw.cmd')
+                Assert-True (-not (Test-Path -LiteralPath (Join-Path $otherBaseDir 'rel-bin'))) 'Shim leaked into .NET CurrentDirectory.'
+
+                # 6. Get-DiscoveredVaults with relative -SettingsPath
+                $rDisc = Invoke-PsScript -ScriptPath $runner -Arguments @('-OtherBaseDir', $otherBaseDir, '-CwdDir', $cwdDir, '-Mode', 'discover', '-CommonModule', $commonModuleScript)
+                Assert-True ($rDisc.ExitCode -eq 0) "Relative -SettingsPath discovery failed: $($rDisc.Output)"
+                Assert-Contains $rDisc.Output 'FOUND_COUNT=1'
+            } finally {
+                if (Test-Path -LiteralPath $regKey) { Remove-Item -LiteralPath $regKey -Recurse -Force -ErrorAction SilentlyContinue }
+            }
+        }
+    }
+
     Register-Test 'All .ps1, .psm1, and .cmd files are pure ASCII and .cmd files use CRLF' {
         $files = Get-ChildItem -Path $repoRoot -Recurse -File | Where-Object { $_.Extension -in '.ps1', '.psm1', '.cmd' }
         Assert-True ($files.Count -gt 0) 'No PowerShell or .cmd files found'

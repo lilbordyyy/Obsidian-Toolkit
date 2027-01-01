@@ -16,6 +16,12 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot '..\lib\ObsidianTools.Common.psm1') -Force
+if (-not [string]::IsNullOrWhiteSpace($LogPath)) {
+    $LogPath = Get-NormalizedLocalPath -Path $LogPath
+}
+if (-not [string]::IsNullOrWhiteSpace($StatusPath)) {
+    $StatusPath = Get-NormalizedLocalPath -Path $StatusPath
+}
 $script:StatusWritten = $false
 $script:PreviousStatus = $null
 $script:ConsecutiveFailures = 0

@@ -15,6 +15,13 @@ function Get-NormalizedLocalPath {
     $cleaned = Format-NormalizedPath -RawPath $Path
     if ([string]::IsNullOrWhiteSpace($cleaned)) { return '' }
     if ($cleaned -match '^[A-Za-z]:\\$') { return $cleaned }
+    if ($cleaned.StartsWith('\', [System.StringComparison]::Ordinal) -and -not $cleaned.StartsWith('\\', [System.StringComparison]::Ordinal)) {
+        $fsRoot = [System.IO.Path]::GetPathRoot((Get-Location -PSProvider FileSystem).ProviderPath)
+        $cleaned = Join-Path $fsRoot $cleaned.TrimStart('\')
+    } elseif (-not [System.IO.Path]::IsPathRooted($cleaned) -and $cleaned -notmatch '^[A-Za-z]:') {
+        $baseDir = (Get-Location -PSProvider FileSystem).ProviderPath
+        $cleaned = Join-Path $baseDir $cleaned
+    }
     $normalized = [System.IO.Path]::GetFullPath($cleaned)
     $root = [System.IO.Path]::GetPathRoot($normalized)
     if (-not [string]::Equals($normalized, $root, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -210,9 +217,9 @@ function Get-VaultDisplayName {
 
 function Get-ObsidianSettingsPath {
     param([string]$SettingsPath)
-    if (-not [string]::IsNullOrWhiteSpace($SettingsPath)) { return $SettingsPath }
+    if (-not [string]::IsNullOrWhiteSpace($SettingsPath)) { return (Get-NormalizedLocalPath -Path $SettingsPath) }
     if ([string]::IsNullOrWhiteSpace($env:APPDATA)) { return '' }
-    return (Join-Path $env:APPDATA 'Obsidian\obsidian.json')
+    return (Get-NormalizedLocalPath -Path (Join-Path $env:APPDATA 'Obsidian\obsidian.json'))
 }
 
 function Get-DiscoveredVaults {
@@ -279,12 +286,12 @@ function Get-DiscoveredVaults {
 function Get-ObsidianToolsConfigPath {
     [CmdletBinding()]
     param([string]$ConfigPath)
-    if (-not [string]::IsNullOrWhiteSpace($ConfigPath)) { return $ConfigPath }
-    if (-not [string]::IsNullOrWhiteSpace($env:OBSIDIAN_TOOLS_CONFIG)) { return $env:OBSIDIAN_TOOLS_CONFIG }
+    if (-not [string]::IsNullOrWhiteSpace($ConfigPath)) { return (Get-NormalizedLocalPath -Path $ConfigPath) }
+    if (-not [string]::IsNullOrWhiteSpace($env:OBSIDIAN_TOOLS_CONFIG)) { return (Get-NormalizedLocalPath -Path $env:OBSIDIAN_TOOLS_CONFIG) }
     if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
         throw 'LOCALAPPDATA is not available; supply -ConfigPath or set OBSIDIAN_TOOLS_CONFIG.'
     }
-    return (Join-Path $env:LOCALAPPDATA 'ObsidianTools\config.json')
+    return (Get-NormalizedLocalPath -Path (Join-Path $env:LOCALAPPDATA 'ObsidianTools\config.json'))
 }
 
 function Get-ObsidianToolsConfigDefaults {

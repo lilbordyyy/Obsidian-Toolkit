@@ -127,9 +127,9 @@ function Set-RegistryPathValue {
 }
 
 function Get-ShimDirectory {
-    if (-not [string]::IsNullOrWhiteSpace($BinDir)) { return [System.IO.Path]::GetFullPath($BinDir) }
+    if (-not [string]::IsNullOrWhiteSpace($BinDir)) { return (Get-NormalizedLocalPath -Path $BinDir) }
     if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { throw 'LOCALAPPDATA is not available; supply -BinDir.' }
-    return (Join-Path $env:LOCALAPPDATA 'ObsidianTools\bin')
+    return (Get-NormalizedLocalPath -Path (Join-Path $env:LOCALAPPDATA 'ObsidianTools\bin'))
 }
 
 function Assert-UserRegistryPath {
