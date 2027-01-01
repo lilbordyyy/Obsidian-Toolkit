@@ -12,9 +12,12 @@ param(
     [string]$OutputDir,
     [string]$BackupDir,
     [ValidateRange(0, 1048576)][int]$MaxFileSizeMB,
+    [ValidateSet('FastForwardOnly', 'Rebase', 'ConflictCopy')][string]$SyncStrategy,
+    [ValidateRange(0, 1048576)][int]$MaxFileMB,
     [ValidateSet('Text', 'Json')][string]$OutputFormat,
     [string]$ReportPath,
     [string]$LogPath,
+    [string]$StatusPath,
     [string]$BinDir,
     [string]$RegistryPath = 'HKCU:\Environment',
     [string]$RemoteUrl,
@@ -35,6 +38,7 @@ param(
     [switch]$SkipOrphans,
     [switch]$SkipAttachments,
     [switch]$SkipFrontmatter,
+    [switch]$SkipSafetyGates,
     [switch]$NonInteractive,
     [switch]$SkipInitialSync
 )
@@ -126,6 +130,42 @@ function Set-RegistryPathValue {
     }
 }
 
+function Send-EnvironmentChangeBroadcast {
+    param([string]$Path)
+    if ($WhatIfPreference) { return }
+    $normalizedRegPath = if ($null -eq $Path) { '' } else { $Path.Trim().TrimEnd('\') }
+    if (-not [string]::Equals($normalizedRegPath, 'HKCU:\Environment', [System.StringComparison]::OrdinalIgnoreCase)) {
+        return
+    }
+    try {
+        if (-not ('ObsidianTools.NativeEnvBroadcast' -as [type])) {
+            Add-Type -Namespace 'ObsidianTools' -Name 'NativeEnvBroadcast' -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Auto)]
+public static extern System.IntPtr SendMessageTimeout(
+    System.IntPtr hWnd,
+    uint Msg,
+    System.UIntPtr wParam,
+    string lParam,
+    uint fuFlags,
+    uint uTimeout,
+    out System.UIntPtr lpdwResult);
+'@
+        }
+        [System.UIntPtr]$result = [System.UIntPtr]::Zero
+        [void][ObsidianTools.NativeEnvBroadcast]::SendMessageTimeout(
+            [System.IntPtr]0xffff,
+            0x001A,
+            [System.UIntPtr]::Zero,
+            'Environment',
+            0x0002,
+            1000,
+            [ref]$result
+        )
+    } catch {
+        # Best-effort broadcast; new shells will still read the updated registry value.
+    }
+}
+
 function Get-ShimDirectory {
     if (-not [string]::IsNullOrWhiteSpace($BinDir)) { return (Get-NormalizedLocalPath -Path $BinDir) }
     if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { throw 'LOCALAPPDATA is not available; supply -BinDir.' }
@@ -191,6 +231,7 @@ function Invoke-InstallShim {
         if ($PSCmdlet.ShouldProcess($RegistryPath, "Add '$directory' to the current user's PATH")) {
             $updatedEntries = @($pathEntries + $directory)
             Set-RegistryPathValue -Path $RegistryPath -NewValue ($updatedEntries -join ';')
+            Send-EnvironmentChangeBroadcast -Path $RegistryPath
             $addedPath = $true
         }
     }
@@ -222,6 +263,7 @@ function Invoke-UninstallShim {
     if ($remainingEntries.Count -ne @($currentPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count) {
         if ($PSCmdlet.ShouldProcess($RegistryPath, "Remove '$directory' from the current user's PATH")) {
             Set-RegistryPathValue -Path $RegistryPath -NewValue ($remainingEntries -join ';')
+            Send-EnvironmentChangeBroadcast -Path $RegistryPath
             $didChange = $true
         }
     }
@@ -295,6 +337,10 @@ try {
                 Remote    = (Get-EffectiveString -Explicit ($PSBoundParameters.ContainsKey('Remote')) -Value $Remote -ConfiguredValue $config.remote -Fallback 'origin')
                 LogPath   = if ($PSBoundParameters.ContainsKey('LogPath')) { $LogPath } else { Join-Path $env:LOCALAPPDATA 'ObsidianVaultGitSync\sync.log' }
             }
+            if ($PSBoundParameters.ContainsKey('SyncStrategy')) { $arguments.SyncStrategy = $SyncStrategy }
+            if ($PSBoundParameters.ContainsKey('MaxFileMB')) { $arguments.MaxFileMB = $MaxFileMB }
+            if ($SkipSafetyGates) { $arguments.SkipSafetyGates = $true }
+            if ($PSBoundParameters.ContainsKey('StatusPath') -and -not [string]::IsNullOrWhiteSpace($StatusPath)) { $arguments.StatusPath = $StatusPath }
             if (Get-EffectiveBoolean -PositiveIsSet ($PSBoundParameters.ContainsKey('NoFilenames')) -NegativeIsSet ($PSBoundParameters.ContainsKey('ShowFilenames')) -ConfiguredValue ([bool]$config.noFilenames)) { $arguments.NoFilenames = $true }
             if ($NoPopup) { $arguments.NoPopup = $true }
             Invoke-ToolkitScript -RelativePath 'obsidian-github-sync\sync-vault-github.ps1' -ScriptArguments $arguments
@@ -341,11 +387,26 @@ try {
         'config' {
             $configuration = Get-EffectiveConfig
             if ($Action -ieq 'set') {
-                $propertyName = $Key
-                $propertyValue = $Value
-                if (-not $propertyName -and $RemainingArgs.Count -ge 1) { $propertyName = $RemainingArgs[0] }
-                if (-not $propertyValue -and $RemainingArgs.Count -ge 2) { $propertyValue = $RemainingArgs[1] }
-                if ([string]::IsNullOrWhiteSpace($propertyName) -or $RemainingArgs.Count -lt 2 -and -not ($PSBoundParameters.ContainsKey('Key') -and $PSBoundParameters.ContainsKey('Value'))) {
+                $hasKeyParam = $PSBoundParameters.ContainsKey('Key')
+                $hasValueParam = $PSBoundParameters.ContainsKey('Value')
+                $positionalIndex = 0
+                $propertyName = $null
+                if ($hasKeyParam) {
+                    $propertyName = $Key
+                } elseif ($RemainingArgs.Count -gt $positionalIndex) {
+                    $propertyName = $RemainingArgs[$positionalIndex]
+                    $positionalIndex++
+                }
+                $hasValue = $false
+                $propertyValue = $null
+                if ($hasValueParam) {
+                    $propertyValue = $Value
+                    $hasValue = $true
+                } elseif ($RemainingArgs.Count -gt $positionalIndex) {
+                    $propertyValue = $RemainingArgs[$positionalIndex]
+                    $hasValue = $true
+                }
+                if ([string]::IsNullOrWhiteSpace($propertyName) -or -not $hasValue) {
                     throw 'config set requires a key and value.'
                 }
                 if (-not $configuration.Contains($propertyName)) { throw "Unknown configuration key '$propertyName'." }

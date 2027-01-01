@@ -48,8 +48,14 @@ function Write-SyncLog {
                 if ($info.Length -gt 1MB) {
                     $tail = @(Get-Content -LiteralPath $LogPath -Tail 500 -Encoding UTF8)
                     $tmpLog = "$LogPath.tmp.$([guid]::NewGuid().ToString('N').Substring(0, 8))"
-                    [System.IO.File]::WriteAllLines($tmpLog, [string[]]$tail, (New-Object System.Text.UTF8Encoding($false)))
-                    Move-Item -LiteralPath $tmpLog -Destination $LogPath -Force
+                    try {
+                        [System.IO.File]::WriteAllLines($tmpLog, [string[]]$tail, (New-Object System.Text.UTF8Encoding($false)))
+                        [System.IO.File]::Replace($tmpLog, $LogPath, [NullString]::Value)
+                    } finally {
+                        if (Test-Path -LiteralPath $tmpLog -PathType Leaf) {
+                            Remove-Item -LiteralPath $tmpLog -Force -ErrorAction SilentlyContinue
+                        }
+                    }
                 }
             }
             [System.IO.File]::AppendAllText($LogPath, ($line + [Environment]::NewLine), (New-Object System.Text.UTF8Encoding($false)))
@@ -298,10 +304,14 @@ function Start-GitCatFileProcess {
 function Test-SyncIgnoreCompiled {
     param(
         [string]$RelativePath,
-        [System.Management.Automation.WildcardPattern[]]$Wildcards
+        [string[]]$Patterns = @(),
+        [System.Management.Automation.WildcardPattern[]]$Wildcards = @()
     )
-    if ($Wildcards.Length -eq 0) { return $false }
+    if ($Patterns.Length -eq 0 -and $Wildcards.Length -eq 0) { return $false }
     $normalizedPath = $RelativePath.Replace('\', '/')
+    foreach ($pattern in $Patterns) {
+        if ([string]::Equals($normalizedPath, $pattern, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
     foreach ($wildcard in $Wildcards) {
         if ($wildcard.IsMatch($normalizedPath)) { return $true }
     }
@@ -327,6 +337,7 @@ function Assert-StagedSafety {
         [System.Collections.Generic.List[object]]$StagedEntries = $null
     )
     if ($SkipSafetyGates) { return }
+    $patternList = New-Object 'System.Collections.Generic.List[string]'
     $wildcardList = New-Object 'System.Collections.Generic.List[System.Management.Automation.WildcardPattern]'
     $syncIgnorePath = Join-Path $script:StatusVault '.syncignore'
     if (Test-Path -LiteralPath $syncIgnorePath -PathType Leaf) {
@@ -334,10 +345,12 @@ function Assert-StagedSafety {
             $entry = $rawLine.Trim()
             if ($entry -and -not $entry.StartsWith('#', [System.StringComparison]::Ordinal)) {
                 $normalizedPattern = $entry.Replace('\', '/')
+                $patternList.Add($normalizedPattern)
                 $wildcardList.Add((New-Object System.Management.Automation.WildcardPattern($normalizedPattern, [System.Management.Automation.WildcardOptions]::IgnoreCase)))
             }
         }
     }
+    $patterns = $patternList.ToArray()
     $wildcards = $wildcardList.ToArray()
 
     if ($null -eq $StagedEntries) {
@@ -345,7 +358,7 @@ function Assert-StagedSafety {
     }
     $candidates = New-Object 'System.Collections.Generic.List[object]'
     foreach ($entry in $StagedEntries) {
-        if (-not (Test-SyncIgnoreCompiled -RelativePath $entry.RelativePath -Wildcards $wildcards)) {
+        if (-not (Test-SyncIgnoreCompiled -RelativePath $entry.RelativePath -Patterns $patterns -Wildcards $wildcards)) {
             $candidates.Add($entry)
         }
     }
@@ -565,9 +578,15 @@ function Assert-StagedSafety {
                     if ($bufLen -gt 0) { $bufPos = 1 }
                 }
 
-                $nulLimit = [Math]::Min(8192, $bytes.Length)
-                if ([System.Array]::IndexOf($bytes, [byte]0, 0, $nulLimit) -ge 0) { continue }
-                $text = $utf8Enc.GetString($bytes)
+                if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) {
+                    $text = [System.Text.Encoding]::Unicode.GetString($bytes, 2, $bytes.Length - 2)
+                } elseif ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF) {
+                    $text = [System.Text.Encoding]::BigEndianUnicode.GetString($bytes, 2, $bytes.Length - 2)
+                } else {
+                    $nulLimit = [Math]::Min(8192, $bytes.Length)
+                    if ([System.Array]::IndexOf($bytes, [byte]0, 0, $nulLimit) -ge 0) { continue }
+                    $text = $utf8Enc.GetString($bytes)
+                }
                 if (-not $secretPrefilter.IsMatch($text)) { continue }
                 if ($null -eq $secretRules) {
                     $secretRules = @(
@@ -661,7 +680,7 @@ function Get-ConflictCopyPath {
     return $candidate
 }
 
-$cleanVault = $VaultPath.Trim().Trim('"', "'")
+$cleanVault = Format-NormalizedPath -RawPath $VaultPath
 if ($cleanVault -match '^[A-Za-z]:[/\\]*$') {
     $cleanVault = $cleanVault.Substring(0, 2) + '\'
 } else {
@@ -781,6 +800,9 @@ try {
     $targetRef = "$Remote/$Branch"
     $remoteTrackingRef = "refs/remotes/$targetRef"
 
+    $pullOffline = $false
+    $authFailureRegex = 'Authentication failed|Permission denied|could not read Username|could not read Password|Logon failed|Host key verification failed|Could not read from remote repository|terminal prompts disabled'
+
     if ($SyncStrategy -eq 'FastForwardOnly' -and $dirtyCount -eq 0 -and $hasHead) {
         $beforeHead = $headOid
         $pullResult = Invoke-GitCapture -GitExe $git -GitArgs @('pull', '--ff-only', '--', $Remote, $Branch)
@@ -796,11 +818,13 @@ try {
             }
         } elseif ($pullDetail -match 'Not possible to fast-forward|divergent') {
             throw 'Fast-forward pull failed: local and remote branches diverged.'
-        } elseif ($pullDetail -match 'Authentication failed|Permission denied|could not read Username') {
-            throw 'Fast-forward pull failed: authentication failed.'
         } elseif ($pullDetail -match "couldn't find remote ref|does not appear to be a git repository") {
+            $pullOffline = $true
             Write-SyncLog "WARN: Fast-forward pull skipped (remote branch '$Remote/$Branch' not found yet)."
+        } elseif ($pullDetail -match $authFailureRegex) {
+            throw 'Fast-forward pull failed: authentication failed.'
         } else {
+            $pullOffline = $true
             Write-SyncLog 'Skipped fast-forward pull (offline or unreachable); continuing.'
         }
     }
@@ -924,12 +948,13 @@ try {
                     [void](Invoke-GitCapture -GitExe $git -GitArgs @('rebase', '--abort'))
                 }
                 $detail = ($pullResult.Output | ForEach-Object { $_.ToString() } | Out-String).Trim()
-                if ($detail -match 'Authentication failed|Permission denied|could not read Username') {
-                    throw 'Rebase pull failed: authentication failed.'
-                }
                 if ($detail -match "couldn't find remote ref|does not appear to be a git repository") {
+                    $pullOffline = $true
                     Write-SyncLog "WARN: Rebase pull skipped (remote branch '$Remote/$Branch' not found yet)."
+                } elseif ($detail -match $authFailureRegex) {
+                    throw 'Rebase pull failed: authentication failed.'
                 } else {
+                    $pullOffline = $true
                     Write-SyncLog 'Skipped rebase pull (offline or unreachable); continuing.'
                 }
             }
@@ -958,6 +983,11 @@ try {
         }
     }
     if ($script:StatusAhead -eq 0) {
+        if ($pullOffline) {
+            Write-SyncLog 'Remote unreachable during pull; local vault has no commits to push.'
+            Complete-Sync -Outcome Skipped -ErrorText 'Remote unreachable during pull; local vault has no commits to push.'
+            return
+        }
         Write-SyncLog 'No vault changes to sync.'
         Complete-Sync -Outcome NoChanges
         return

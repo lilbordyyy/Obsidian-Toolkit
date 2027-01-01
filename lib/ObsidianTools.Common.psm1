@@ -3,7 +3,17 @@ $ErrorActionPreference = 'Stop'
 function Format-NormalizedPath {
     param([AllowNull()][string]$RawPath)
     if ($null -eq $RawPath) { return '' }
-    $clean = $RawPath.Trim().Trim('"', "'").Replace('/', '\')
+    $clean = $RawPath.Trim()
+    if ($clean.Length -ge 2) {
+        if (($clean.StartsWith('"', [System.StringComparison]::Ordinal) -and $clean.EndsWith('"', [System.StringComparison]::Ordinal)) -or
+            ($clean.StartsWith("'", [System.StringComparison]::Ordinal) -and $clean.EndsWith("'", [System.StringComparison]::Ordinal))) {
+            $clean = $clean.Substring(1, $clean.Length - 2).Trim()
+        }
+    }
+    if ($clean -match '^([A-Za-z]:)"$') {
+        return ($Matches[1] + '\')
+    }
+    $clean = $clean.Replace('/', '\')
     if ($clean -match '^[A-Za-z]:[/\\]*$') {
         return ($clean.Substring(0, 2) + '\')
     }
@@ -351,24 +361,25 @@ function Get-ObsidianToolsConfig {
             $value = $loaded[$key]
             if ($key -in @('defaultVault', 'branch', 'remote', 'outputDir', 'backupDir')) {
                 if (-not ($value -is [string])) { throw "Configuration value '$key' must be a string." }
+                if (($key -eq 'branch' -or $key -eq 'remote') -and -not [string]::IsNullOrWhiteSpace($value)) {
+                    [void](Assert-GitRefName -Name $value -Kind $key)
+                }
                 $defaults[$key] = $value
             } elseif ($key -in @('frontmatter', 'includeExtraFormats', 'recursive', 'noFilenames')) {
                 if (-not ($value -is [bool])) { throw "Configuration value '$key' must be a boolean." }
                 $defaults[$key] = $value
             } elseif ($key -eq 'timeoutSeconds') {
-                $number = 0
                 $maximum = 3600
-                if (-not [int]::TryParse([string]$value, [ref]$number) -or $number -lt 1 -or $number -gt $maximum) {
+                if (-not ($value -is [int] -or $value -is [int64]) -or [int64]$value -lt 1 -or [int64]$value -gt $maximum) {
                     throw "Configuration value '$key' must be an integer between 1 and $maximum."
                 }
-                $defaults[$key] = $number
+                $defaults[$key] = [int]$value
             } elseif ($key -eq 'maxFileSizeMB') {
-                $number = 0
                 $maximum = 1048576
-                if (-not [int]::TryParse([string]$value, [ref]$number) -or $number -lt 0 -or $number -gt $maximum) {
+                if (-not ($value -is [int] -or $value -is [int64]) -or [int64]$value -lt 0 -or [int64]$value -gt $maximum) {
                     throw "Configuration value '$key' must be an integer between 0 and $maximum."
                 }
-                $defaults[$key] = $number
+                $defaults[$key] = [int]$value
             }
         }
         return $defaults
