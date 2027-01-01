@@ -180,31 +180,29 @@ function ConvertFrom-JsonCompat {
     }
 }
 
+$script:RxNonAscii = New-Object System.Text.RegularExpressions.Regex '[^\x00-\x7F]', ([System.Text.RegularExpressions.RegexOptions]::Compiled)
+
 function ConvertTo-AsciiSafeJson {
     param(
         [AllowNull()][object]$InputObject,
         [int]$Depth = 6
     )
     $json = ConvertTo-Json -InputObject $InputObject -Depth $Depth
-    if ([string]::IsNullOrEmpty($json)) { return $json }
-    $hasNonAscii = $false
-    for ($i = 0; $i -lt $json.Length; $i++) {
-        if ([int]$json[$i] -gt 0x7F) {
-            $hasNonAscii = $true
-            break
+    if ([string]::IsNullOrEmpty($json) -or -not $script:RxNonAscii.IsMatch($json)) { return $json }
+    $nonAsciiMatches = $script:RxNonAscii.Matches($json)
+    $builder = New-Object System.Text.StringBuilder ($json.Length + ($nonAsciiMatches.Count * 5))
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $pos = 0
+    foreach ($match in $nonAsciiMatches) {
+        if ($match.Index -gt $pos) {
+            [void]$builder.Append($json, $pos, $match.Index - $pos)
         }
+        [void]$builder.Append('\u')
+        [void]$builder.Append(([int]$json[$match.Index]).ToString('x4', $inv))
+        $pos = $match.Index + 1
     }
-    if (-not $hasNonAscii) { return $json }
-    $builder = New-Object System.Text.StringBuilder ($json.Length + 32)
-    for ($i = 0; $i -lt $json.Length; $i++) {
-        $ch = $json[$i]
-        $code = [int]$ch
-        if ($code -gt 0x7F) {
-            [void]$builder.Append('\u')
-            [void]$builder.Append($code.ToString('x4', [System.Globalization.CultureInfo]::InvariantCulture))
-        } else {
-            [void]$builder.Append($ch)
-        }
+    if ($pos -lt $json.Length) {
+        [void]$builder.Append($json, $pos, $json.Length - $pos)
     }
     return $builder.ToString()
 }
