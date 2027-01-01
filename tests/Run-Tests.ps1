@@ -227,6 +227,56 @@ try {
     # ------------------------------------------------------------
     # 1. Test-VaultHealth.ps1
     # ------------------------------------------------------------
+    Register-Test 'VaultHealth: JSON contract for counts, statuses, and optional checks' {
+        $vault = Join-Path $tempRoot 'vault-json-contract'
+        Write-Utf8NoBom (Join-Path $vault '.obsidian\app.json') '{}'
+        Write-Utf8NoBom (Join-Path $vault '.obsidian\templates.json') '{'
+        Write-Utf8NoBom (Join-Path $vault 'Home.md') '[[Peer]] [[Missing]]'
+        Write-Utf8NoBom (Join-Path $vault 'Peer.md') '[[Home]]'
+        Write-Utf8NoBom (Join-Path $vault 'Alone.md') '[Missing](Lost.md)'
+
+        $res = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $vault, '-SkipGit', '-OutputFormat', 'Json')
+        Assert-True ($res.ExitCode -eq 1) "Expected exit 1 for invalid JSON: $($res.Output)"
+        $report = $res.Output | ConvertFrom-Json
+        foreach ($key in 'timestamp', 'vaultPath', 'overall', 'fails', 'warnings', 'reportPath', 'checks') {
+            Assert-True ($report.PSObject.Properties.Name -ccontains $key) "Missing JSON field: $key"
+        }
+        Assert-True ($report.timestamp -is [string] -and $report.timestamp.Length -gt 0) 'Expected a timestamp string'
+        Assert-True ($report.vaultPath -is [string] -and $report.vaultPath -eq $vault) 'Expected the fixture vault path'
+        Assert-True ($null -eq $report.reportPath) 'Expected null reportPath without -ReportPath'
+        Assert-True ($report.overall -ceq 'ATTENTION') 'Expected overall ATTENTION'
+
+        $checks = $report.checks
+        $checkNames = @(
+            'obsidianJson', 'wikilinks', 'markdownLinks', 'ambiguousWikilinks', 'orphans', 'unusedAttachments',
+            'frontmatter', 'largeFiles', 'indexFile', 'scheduledTasks', 'backup', 'requiredFiles', 'git', 'sync'
+        )
+        foreach ($key in $checkNames) {
+            Assert-True ($checks.PSObject.Properties.Name -ccontains $key) "Missing JSON field: checks.$key"
+        }
+
+        # ConvertFrom-Json uses Int32 on Windows PowerShell and Int64 on PowerShell 7.
+        foreach ($count in $report.fails, $report.warnings, $checks.obsidianJson.total, $checks.obsidianJson.valid, $checks.wikilinks.checked) {
+            Assert-True ($count -is [int] -or $count -is [long]) "Expected an integer count, got '$count'"
+        }
+        Assert-True ($report.fails -eq 1 -and $report.warnings -eq 2) 'Expected one failure and two warnings'
+        $json = $checks.obsidianJson
+        Assert-True ($json.status -ceq 'FAIL' -and $json.total -eq 2 -and $json.valid -eq 1) 'Expected one invalid config out of two'
+        Assert-True ($json.invalid -is [array] -and $json.invalid.Count -eq 1) 'Expected a single-entry invalid array'
+        $links = $checks.wikilinks
+        Assert-True ($links.status -ceq 'WARN' -and $links.checked -eq 3) 'Expected WARN for three checked wikilinks'
+        Assert-True ($links.broken -is [array] -and $links.broken.Count -eq 1) 'Expected a single-entry broken array'
+        Assert-True ($links.broken[0].source -ceq 'Home.md' -and $links.broken[0].link -ceq 'Missing') 'Unexpected broken wikilink'
+        Assert-True ($checks.markdownLinks.status -ceq 'WARN') 'Expected WARN for the missing Markdown target'
+        Assert-True ($checks.orphans.status -ceq 'INFO') 'Expected INFO for the orphan note'
+        Assert-True ($checks.frontmatter.status -ceq 'PASS') 'Expected PASS for frontmatter'
+        Assert-True ($checks.git.status -ceq 'SKIP' -and $checks.git.isRepo -is [bool] -and -not $checks.git.isRepo) 'Expected skipped Git check'
+        Assert-True ($checks.scheduledTasks -is [array] -and $checks.scheduledTasks.Count -eq 0) 'Expected an empty scheduledTasks array'
+        foreach ($key in 'indexFile', 'backup', 'requiredFiles', 'sync') {
+            Assert-True ($null -eq $checks.$key) "Expected null checks.$key"
+        }
+    }
+
     Register-Test 'VaultHealth: valid JSON, wikilinks, subfolder suffix non-orphan, IndexFile without .md' {
         $vault = Join-Path $tempRoot 'vault-ok'
         Write-Utf8NoBom (Join-Path $vault '.obsidian\app.json') '{"strictLineBreaks":false}'
