@@ -8,6 +8,12 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'lib\ObsidianTools.Common.psm1') -Force
+if (-not [string]::IsNullOrWhiteSpace($SyncLogPath)) {
+    $SyncLogPath = Get-NormalizedLocalPath -Path $SyncLogPath
+}
+if (-not [string]::IsNullOrWhiteSpace($SyncStatusPath)) {
+    $SyncStatusPath = Get-NormalizedLocalPath -Path $SyncStatusPath
+}
 
 function Invoke-Safe {
     param([scriptblock]$Action)
