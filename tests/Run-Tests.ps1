@@ -2195,7 +2195,7 @@ Body with no closing fence.
         $expectedExports = @(
             'Format-NormalizedPath', 'Get-NormalizedLocalPath', 'Find-Git', 'Find-MarkItDown',
             'Invoke-GitCapture', 'Invoke-GitCaptureWithUtf8OutputEncoding', 'Assert-GitRefName',
-            'Assert-TaskName', 'Test-JsonText', 'ConvertFrom-JsonCompat', 'Get-VaultDisplayName',
+            'Assert-TaskName', 'Test-JsonText', 'ConvertFrom-JsonCompat', 'ConvertTo-AsciiSafeJson', 'Get-VaultDisplayName',
             'Get-DiscoveredVaults', 'Resolve-VaultPath', 'Get-RootScheduledTask',
             'Get-InstalledSyncTasks', 'Remove-RootScheduledTask', 'Show-DesktopNotification',
             'Get-ObsidianToolsConfigPath', 'Get-ObsidianToolsConfigDefaults',
@@ -2211,6 +2211,14 @@ Body with no closing fence.
         Assert-True (-not (Test-JsonText -RawText '{broken')) 'Invalid JSON was accepted.'
         $parsed = ConvertFrom-JsonCompat -JsonText '{"nodes":[{"file":"Assets/a.png"}]}'
         Assert-True ($parsed.nodes.Count -eq 1) 'ConvertFrom-JsonCompat returned unexpected JSON.'
+        $emoji = [System.Char]::ConvertFromUtf32(0x1F600)
+        $nonAsciiSample = 'caf' + [string][char]0x00E9 + '-' + $emoji
+        $asciiJson = ConvertTo-AsciiSafeJson -InputObject ([ordered]@{ label = $nonAsciiSample }) -Depth 4
+        for ($i = 0; $i -lt $asciiJson.Length; $i++) {
+            Assert-True ([int]$asciiJson[$i] -le 0x7F) "ConvertTo-AsciiSafeJson emitted non-ASCII char at $i."
+        }
+        $roundTripped = ConvertFrom-JsonCompat -JsonText $asciiJson
+        Assert-True ($roundTripped['label'] -ceq $nonAsciiSample) 'ConvertTo-AsciiSafeJson did not round-trip Unicode and surrogate pairs.'
 
         $configPath = Join-Path $tempRoot 'common-config\config.json'
         $defaults = Get-ObsidianToolsConfig -ConfigPath $configPath
@@ -2553,7 +2561,7 @@ Write-Output "MOCK_RECURSIVE=$($Recursive.IsPresent)"
         $helperNames = @(
             'Format-NormalizedPath', 'Get-NormalizedLocalPath', 'ConvertTo-NativeArgument', 'Start-ProcessWithBomFreeStdin', 'Find-Git', 'Find-MarkItDown',
             'Invoke-GitCapture', 'Invoke-GitCaptureWithUtf8OutputEncoding', 'Assert-GitRefName',
-            'Assert-TaskName', 'Test-JsonText', 'ConvertFrom-JsonCompat', 'Get-VaultDisplayName',
+            'Assert-TaskName', 'Test-JsonText', 'ConvertFrom-JsonCompat', 'ConvertTo-AsciiSafeJson', 'Get-VaultDisplayName',
             'Get-DiscoveredVaults', 'Resolve-VaultPath', 'Get-RootScheduledTask',
             'Get-InstalledSyncTasks', 'Remove-RootScheduledTask', 'Show-DesktopNotification'
         )
@@ -2882,6 +2890,105 @@ Write-Output "MOCK_RECURSIVE=$($Recursive.IsPresent)"
         $doOverwrite = Invoke-PsScript -ScriptPath $setupScript -EnvOverrides @{ APPDATA = $appData } -StdinText "5`n1`ny`ny`nn`n0"
         Assert-True ($doOverwrite.ExitCode -eq 0) "Setup Option 5 overwrite failed: $($doOverwrite.Output)"
         Assert-Contains (Get-Content -LiteralPath $reportPath -Raw -Encoding UTF8) '# Vault Health Report'
+    }
+
+    Register-Test 'Repair-VaultHealth: handles non-ASCII paths on PS5.1 and keeps backups complete or fail-closed under file locks' {
+        # 1. Non-ASCII note, moved link target, spaced markdown link, and unused attachment
+        $vault = Join-Path $tempRoot 'repair-nonascii-vault'
+        $backupDir = Join-Path $tempRoot 'repair-nonascii-backups'
+        $cafe = 'caf' + [string][char]0x00E9
+        $naive = 'na' + [string][char]0x00EF + 've'
+        $resume = 'r' + [string][char]0x00E9 + 'sum' + [string][char]0x00E9
+        Write-Utf8NoBom (Join-Path $vault 'Topic.md') 'Topic.'
+        Write-Utf8NoBom (Join-Path $vault "New\$naive.md") 'Moved non-ASCII note.'
+        Write-Utf8NoBom (Join-Path $vault "My $resume.md") 'Spaced non-ASCII note.'
+        Write-Utf8NoBom (Join-Path $vault "Assets\$resume.png") 'non-ascii-attachment'
+        $cafeBody = @(
+            '---',
+            'parent: [[Topic]]',
+            '---',
+            "See [[Old/$naive]] and [CV](My $resume.md)."
+        ) -join "`r`n"
+        Write-Utf8NoBom (Join-Path $vault "$cafe.md") ($cafeBody + "`r`n")
+
+        $nonAsciiApply = Invoke-PsScript -ScriptPath $repairScript -Arguments @('-VaultPath', $vault, '-Apply', '-BackupDir', $backupDir, '-OutputFormat', 'Json')
+        Assert-True ($nonAsciiApply.ExitCode -eq 0) "Non-ASCII repair failed: $($nonAsciiApply.Output)"
+        $nonAsciiData = $nonAsciiApply.Output | ConvertFrom-Json -ErrorAction Stop
+        Assert-True $nonAsciiData.applied 'Expected applied=true for non-ASCII repair.'
+        Assert-True ($nonAsciiData.plannedChanges -eq 2) "Expected 2 planned changes for non-ASCII vault, got $($nonAsciiData.plannedChanges)."
+        Assert-True (@($nonAsciiData.editedFiles | Where-Object { $_.path -eq "$cafe.md" }).Count -eq 1) "JSON editedFiles did not preserve '$cafe.md': $($nonAsciiApply.Output)"
+        Assert-True (@($nonAsciiData.movedAttachments | Where-Object { $_.from -eq "Assets/$resume.png" }).Count -eq 1) "JSON movedAttachments did not preserve 'Assets/$resume.png': $($nonAsciiApply.Output)"
+
+        $cafeAfter = Get-Content -LiteralPath (Join-Path $vault "$cafe.md") -Raw -Encoding UTF8
+        Assert-Contains $cafeAfter 'parent: "[[Topic]]"'
+        Assert-Contains $cafeAfter "[[New/$naive]]"
+        Assert-Contains $cafeAfter "[CV](My%20$resume.md)"
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $vault "Assets\$resume.png"))) 'Unused non-ASCII attachment was not moved.'
+        Assert-True (Test-Path -LiteralPath (Join-Path $vault ".trash\Assets\$resume.png") -PathType Leaf) 'Quarantined non-ASCII attachment missing.'
+
+        $recheck = Invoke-PsScript -ScriptPath $vaultCheckScript -Arguments @('-VaultPath', $vault, '-OutputFormat', 'Json')
+        Assert-True ($recheck.ExitCode -eq 0) "Non-ASCII recheck failed: $($recheck.Output)"
+        $recheckData = $recheck.Output | ConvertFrom-Json -ErrorAction Stop
+        Assert-True (@($recheckData.checks.wikilinks.broken).Count -eq 0) 'Recheck still reports broken non-ASCII wikilinks.'
+        Assert-True (@($recheckData.checks.markdownLinks.broken).Count -eq 0) 'Recheck still reports broken non-ASCII Markdown links.'
+        Assert-True (@($recheckData.checks.frontmatter.issues).Count -eq 0) 'Recheck still reports frontmatter issues on non-ASCII note.'
+        Assert-True (@($recheckData.checks.unusedAttachments.items).Count -eq 0) 'Recheck still reports unused non-ASCII attachment.'
+
+        # 2. Unrelated exclusive lock must not skip backing up other files, and ReadWrite-shared files still back up
+        $lockVault = Join-Path $tempRoot 'repair-backup-locked-vault'
+        $lockBackupDir = Join-Path $tempRoot 'repair-backup-locked-out'
+        Write-Utf8NoBom (Join-Path $lockVault 'aaa-locked.txt') 'exclusively locked'
+        Write-Utf8NoBom (Join-Path $lockVault 'bbb-shared.txt') 'shared readwrite'
+        Write-Utf8NoBom (Join-Path $lockVault 'Topic.md') 'Topic.'
+        Write-Utf8NoBom (Join-Path $lockVault 'zzz-Meta.md') "---`r`nparent: [[Topic]]`r`n---`r`nBody`r`n"
+
+        $exclStream = [System.IO.File]::Open((Join-Path $lockVault 'aaa-locked.txt'), [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        $sharedStream = [System.IO.File]::Open((Join-Path $lockVault 'bbb-shared.txt'), [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::ReadWrite)
+        try {
+            $lockRun = Invoke-PsScript -ScriptPath $repairScript -Arguments @('-VaultPath', $lockVault, '-Apply', '-FixFrontmatter', '-BackupDir', $lockBackupDir, '-OutputFormat', 'Json')
+            Assert-True ($lockRun.ExitCode -eq 0) "Repair with unrelated locked file failed: $($lockRun.Output)"
+            $jsonStart = $lockRun.Output.IndexOf('{')
+            Assert-True ($jsonStart -ge 0) "Expected JSON output from locked-file repair: $($lockRun.Output)"
+            # Invoke-ProcessCapture combines stderr after stdout; verify stdout itself starts with JSON
+            Assert-True ($lockRun.Output.TrimStart().StartsWith('{')) "Warning leaked before JSON stdout: $($lockRun.Output)"
+            $jsonEnd = $lockRun.Output.LastIndexOf('}')
+            $lockJson = $lockRun.Output.Substring($jsonStart, $jsonEnd - $jsonStart + 1) | ConvertFrom-Json -ErrorAction Stop
+            Assert-True (Test-Path -LiteralPath $lockJson.backupArchive -PathType Leaf) 'Backup archive missing.'
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $zip = [System.IO.Compression.ZipFile]::OpenRead($lockJson.backupArchive)
+            try {
+                $entryNames = @($zip.Entries | ForEach-Object { $_.FullName })
+            } finally {
+                $zip.Dispose()
+            }
+            Assert-True ($entryNames -contains 'zzz-Meta.md') "Backup ZIP omitted repaired file zzz-Meta.md: $($entryNames -join ', ')"
+            Assert-True ($entryNames -contains 'Topic.md') "Backup ZIP omitted Topic.md: $($entryNames -join ', ')"
+            Assert-True ($entryNames -contains 'bbb-shared.txt') "Backup ZIP omitted ReadWrite-shared bbb-shared.txt: $($entryNames -join ', ')"
+        } finally {
+            $sharedStream.Dispose()
+            $exclStream.Dispose()
+        }
+
+        # 3. Exclusively locked planned repair target (unused attachment) must fail closed before mutating any file and leave no partial ZIP
+        $failVault = Join-Path $tempRoot 'repair-backup-failclosed-vault'
+        $failBackupDir = Join-Path $tempRoot 'repair-backup-failclosed-out'
+        Write-Utf8NoBom (Join-Path $failVault 'Topic.md') 'Topic.'
+        Write-Utf8NoBom (Join-Path $failVault 'OtherMeta.md') "---`r`nparent: [[Topic]]`r`n---`r`nBody`r`n"
+        Write-Utf8NoBom (Join-Path $failVault 'Assets\LockedAttach.png') 'locked unused attachment'
+
+        $targetLock = [System.IO.File]::Open((Join-Path $failVault 'Assets\LockedAttach.png'), [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        try {
+            $failRun = Invoke-PsScript -ScriptPath $repairScript -Arguments @('-VaultPath', $failVault, '-Apply', '-BackupDir', $failBackupDir)
+            Assert-True ($failRun.ExitCode -ne 0) "Expected repair to fail closed when planned target is locked: $($failRun.Output)"
+            Assert-Contains $failRun.Output 'Could not back up planned repair target'
+        } finally {
+            $targetLock.Dispose()
+        }
+        $otherAfter = Get-Content -LiteralPath (Join-Path $failVault 'OtherMeta.md') -Raw -Encoding UTF8
+        Assert-Contains $otherAfter 'parent: [[Topic]]' 'OtherMeta.md was mutated despite failed pre-repair backup!'
+        Assert-True (Test-Path -LiteralPath (Join-Path $failVault 'Assets\LockedAttach.png') -PathType Leaf) 'LockedAttach.png disappeared unexpectedly.'
+        $leftoverZips = if (Test-Path -LiteralPath $failBackupDir) { @(Get-ChildItem -LiteralPath $failBackupDir -Filter '*.zip' -File) } else { @() }
+        Assert-True ($leftoverZips.Count -eq 0) "Failed backup left partial ZIP behind: $($leftoverZips.Name -join ', ')"
     }
 
     Register-Test 'All .ps1, .psm1, and .cmd files are pure ASCII and .cmd files use CRLF' {
