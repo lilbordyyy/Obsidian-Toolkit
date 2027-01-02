@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for helping improve Obsidian Toolkit. We welcome **substantive contributions only** (real features, bug fixes, and benchmarks) -- we decline drive-by micro-PRs, typo fixes, and isolated minor test PRs. Link a `help wanted` issue (or open an Issue to discuss first), and disclose any AI assistance.
+Thanks for helping improve Obsidian Toolkit. Issues, bug reports, and PRs are welcome — open an Issue first for bigger changes, and follow the PowerShell rules below.
 
 ## Rules
 
