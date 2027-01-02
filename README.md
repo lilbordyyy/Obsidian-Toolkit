@@ -18,7 +18,7 @@
 
 </div>
 
-User-scoped PowerShell tools that help you convert files to Markdown, back up your Obsidian vault to GitHub, and check vault health on Windows 10 and 11. Tested on Windows PowerShell 5.1 and PowerShell 7+, with no extra Obsidian plugins required.
+PowerShell scripts I wrote to handle boring Obsidian vault chores on Windows 10 and 11: right-click MarkItDown conversion, hourly GitHub backups, and health checks. Tested on both PowerShell 5.1 and 7+ with no extra Obsidian plugins.
 
 ## Highlights
 
@@ -136,7 +136,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1
 
 ## Contributing
 
-We welcome **substantive contributions only** (real features, bug fixes, and benchmarks — no drive-by micro-edits or minor test PRs). See [CONTRIBUTING.md](CONTRIBUTING.md) and browse [open `help wanted` issues](https://github.com/lilbordyyy/Obsidian-Toolkit/issues?q=is%3Aopen+label%3A%22help+wanted%22):
+Issues, bug reports, and PRs are welcome. Check [CONTRIBUTING.md](CONTRIBUTING.md) or browse [open `help wanted` issues](https://github.com/lilbordyyy/Obsidian-Toolkit/issues?q=is%3Aopen+label%3A%22help+wanted%22) if you want to help out:
 
 - **PowerShell 5.1 & 7+ compatibility fixes** — resolve real cross-version bugs verified by `tests/Run-Tests.ps1`
 - **MarkItDown context menu features** — add new format support or improve error handling for real workflows
@@ -146,7 +146,5 @@ We welcome **substantive contributions only** (real features, bug fixes, and ben
 <div align="center">
 
 **Built by [lilbordyyy](https://github.com/lilbordyyy)** · [Contributing](CONTRIBUTING.md) · [MIT License](LICENSE) · [Support via Finance HQ](https://lilbordyyy.github.io/Finance-HQ/)
-
-<sub>Built and tested with help from Google Antigravity.</sub>
 
 </div>
