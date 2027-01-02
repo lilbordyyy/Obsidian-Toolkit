@@ -138,6 +138,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1
 
 Issues, bug reports, and PRs are welcome. Check [CONTRIBUTING.md](CONTRIBUTING.md) or browse [open `help wanted` issues](https://github.com/lilbordyyy/Obsidian-Toolkit/issues?q=is%3Aopen+label%3A%22help+wanted%22) if you want to help out:
 
+- **Broken embed & orphan attachment detection in vault health** ([#118](https://github.com/lilbordyyy/Obsidian-Toolkit/issues/118)) — `help wanted`
 - **PowerShell 5.1 & 7+ compatibility fixes** — resolve real cross-version bugs verified by `tests/Run-Tests.ps1`
 - **MarkItDown context menu features** — add new format support or improve error handling for real workflows
 
