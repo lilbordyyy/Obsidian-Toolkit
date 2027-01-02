@@ -7,12 +7,12 @@
   <circle cx="64" cy="42" r="5" fill="#F5C451"/>
   <circle cx="82" cy="42" r="5" fill="#30D158"/>
   <text x="102" y="46" font-family="Cascadia Mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" fill="#8B949E">lilbordyyy/Obsidian-Toolkit</text>
-  <rect x="728" y="31" width="108" height="22" rx="11" fill="#0D1117" stroke="#FFC799" stroke-opacity="0.50" stroke-width="1"/>
-  <text x="782" y="46" text-anchor="middle" font-family="Google Sans, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="11" font-weight="600" fill="#FFC799">Zero admin</text>
+  <rect x="728" y="31" width="108" height="22" rx="11" fill="#0D1117" stroke="#6B8AFF" stroke-opacity="0.60" stroke-width="1"/>
+  <text x="782" y="46" text-anchor="middle" font-family="Google Sans, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="11" font-weight="600" fill="#6B8AFF">Zero admin</text>
   <!-- Left editorial block -->
   <text x="44" y="128" font-family="Google Sans, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="30" font-weight="700" fill="#E6EDF3" letter-spacing="-0.6">Obsidian Toolkit</text>
   <text x="44" y="160" font-family="Google Sans, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="14.5" fill="#8B949E">Right-click Markdown, hourly sync, and vault repair.</text>
-  <rect x="44" y="192" width="108" height="3" rx="1.5" fill="#FFC799"/>
+  <rect x="44" y="192" width="108" height="3" rx="1.5" fill="#6B8AFF"/>
   <rect x="160" y="192" width="48" height="3" rx="1.5" fill="#E6EDF3"/>
   <text x="44" y="220" font-family="Google Sans, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" fill="#8B949E">PowerShell 5.1/7+ · MIT license</text>
   <!-- Right 2x2 clean flat status tiles (Red -> Gold -> Green -> Blue) -->
