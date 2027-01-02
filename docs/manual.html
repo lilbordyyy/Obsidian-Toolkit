@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Obsidian Toolkit User Manual // V1.1.0</title>
+  <style>
+    :root {
+      --cobalt: #2F52E0; --cobalt-hi: #2F52E0; --selected-bg: #EEF2FF;
+      --green: #1E8E3E; --green-text: #FFFFFF; --paper: #F7F7F4; --surface: #FFFFFF;
+      --tint: #EFEFEA; --ink: #141517; --muted: #5A5E66; --grid: #D4D4CE;
+      --grid-strong: #141517; --iso-top: #FFFFFF; --iso-stroke: #141517;
+      --font-sans: 'Google Sans', 'Segoe UI', system-ui, sans-serif;
+      --font-mono: 'Cascadia Mono', 'Consolas', ui-monospace, monospace;
+    }
+    html[data-theme="dark"] {
+      --cobalt: #2F52E0; --cobalt-hi: #6B8AFF; --selected-bg: #15224A;
+      --green: #30D158; --green-text: #0D1117; --paper: #0D1117; --surface: #161B22;
+      --tint: #1C2128; --ink: #E6EDF3; --muted: #8B949E; --grid: #30363D;
+      --grid-strong: #484F58; --iso-top: #1E242C; --iso-stroke: #7D8590;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
+    body { background: var(--paper); color: var(--ink); font-family: var(--font-sans); font-size: 13.5px; line-height: 1.5; }
+    .shell { display: grid; grid-template-columns: 244px minmax(0, 1fr); min-height: 100vh; }
+    .sidebar { position: sticky; top: 0; height: 100vh; background: var(--surface); border-right: 1px solid var(--grid); display: flex; flex-direction: column; padding: 20px 16px; overflow-y: auto; }
+    .sb-brand { display: flex; align-items: center; gap: 9px; padding-bottom: 14px; border-bottom: 1px solid var(--grid-strong); margin-bottom: 16px; }
+    .sb-swatch { width: 14px; height: 14px; background: var(--cobalt); flex-shrink: 0; }
+    .sb-brand-text { font-family: var(--font-mono); font-size: 10.6px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; line-height: 1.25; }
+    .sb-label { font-family: var(--font-mono); font-size: 9.8px; font-weight: 700; letter-spacing: 0.14em; text-transform: uppercase; color: var(--muted); margin-bottom: 8px; }
+    .toc { list-style: none; display: flex; flex-direction: column; gap: 2px; margin-bottom: auto; }
+    .toc a { display: flex; align-items: baseline; gap: 8px; text-decoration: none; color: var(--ink); padding: 6px 8px; border-left: 2px solid transparent; font-size: 12.2px; }
+    .toc a:hover, .toc a.active { background: var(--selected-bg); border-left-color: var(--cobalt-hi); color: var(--cobalt-hi); font-weight: 700; }
+    .toc-num { font-family: var(--font-mono); font-size: 10.2px; font-weight: 700; color: var(--cobalt-hi); }
+    .sb-meta { border-top: 1px solid var(--grid); padding-top: 14px; margin-top: 16px; display: flex; flex-direction: column; gap: 8px; }
+    .sb-kv { font-family: var(--font-mono); font-size: 10px; color: var(--muted); line-height: 1.65; }
+    .sb-kv strong { color: var(--ink); }
+    .btn-side { width: 100%; font-family: var(--font-mono); font-size: 10.8px; font-weight: 700; text-transform: uppercase; color: var(--ink); background: var(--paper); border: 1px solid var(--grid-strong); padding: 8px 10px; cursor: pointer; }
+    .btn-side:hover { border-color: var(--cobalt-hi); color: var(--cobalt-hi); }
+    .cover { background-color: var(--cobalt); background-image: linear-gradient(to right, rgba(255,255,255,0.12) 1px, transparent 1px), linear-gradient(to bottom, rgba(255,255,255,0.12) 1px, transparent 1px); background-size: 40px 40px; border-bottom: 1px solid var(--grid-strong); color: #FFFFFF; padding: 36px 32px 28px; }
+    .cover-meta { display: flex; flex-wrap: wrap; gap: 10px 18px; font-family: var(--font-mono); font-size: 10.6px; font-weight: 700; letter-spacing: 0.12em; text-transform: uppercase; margin-bottom: 14px; }
+    .cover-tag { background: #0D1117; color: #FFFFFF; padding: 3px 8px; }
+    .cover-title { font-size: clamp(24px, 3.6vw, 34px); font-weight: 700; letter-spacing: -0.02em; margin-bottom: 8px; }
+    .cover-sub { font-size: 14.5px; color: #E6EDF3; max-width: 62ch; margin-bottom: 20px; }
+    .opz-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .opz-key { display: inline-flex; align-items: center; gap: 7px; background: #0D1117; color: #E6EDF3; border: 1px solid #30363D; padding: 7px 11px; font-family: var(--font-mono); font-size: 11.4px; font-weight: 600; cursor: pointer; }
+    .opz-key.copied { background: #30D158; border-color: #30D158; color: #0D1117; }
+    .opz-dot { width: 6px; height: 6px; background: #6B8AFF; }
+    .opz-sep { font-family: var(--font-mono); font-weight: 700; }
+    .section { border-bottom: 1px solid var(--grid); padding: 28px 32px; }
+    .sec-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 8px 16px; margin-bottom: 16px; }
+    .sec-kicker { font-family: var(--font-mono); font-size: 10px; font-weight: 700; letter-spacing: 0.14em; text-transform: uppercase; color: var(--cobalt-hi); margin-bottom: 3px; }
+    .sec-title { font-size: 19px; font-weight: 700; }
+    .sec-hint { font-family: var(--font-mono); font-size: 10.5px; color: var(--muted); }
+    .panel { border: 1px solid var(--grid); background: var(--surface); }
+    .svg-wrap { padding: 14px; border-bottom: 1px solid var(--grid); background: var(--paper); overflow-x: auto; }
+    .svg-wrap svg { display: block; width: 100%; height: auto; min-width: 580px; }
+    .bp-node { cursor: pointer; }
+    .bp-box { fill: var(--iso-top); stroke: var(--iso-stroke); stroke-width: 1.2; }
+    .bp-node:hover .bp-box, .bp-node.active .bp-box { fill: var(--selected-bg); stroke: var(--cobalt-hi); stroke-width: 1.8; }
+    .bp-circle { fill: var(--surface); stroke: var(--iso-stroke); stroke-width: 1.2; }
+    .bp-num { fill: var(--ink); font-family: var(--font-mono); font-size: 11px; font-weight: 700; }
+    .bp-node:hover .bp-circle, .bp-node.active .bp-circle { fill: var(--cobalt); stroke: var(--cobalt); }
+    .bp-node:hover .bp-num, .bp-node.active .bp-num { fill: #FFFFFF; }
+    .bp-label { fill: var(--ink); font-family: var(--font-sans); font-size: 12px; font-weight: 700; }
+    .bp-sub { fill: var(--muted); font-family: var(--font-mono); font-size: 9.8px; }
+    .bp-wire { fill: none; stroke: var(--iso-stroke); stroke-width: 1.15; stroke-dasharray: 4 3; }
+    .bp-arrow { fill: var(--iso-stroke); }
+    .legend-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border-bottom: 1px solid var(--grid); }
+    .legend-btn { display: flex; align-items: center; gap: 10px; padding: 9px 12px; background: var(--surface); color: var(--ink); border: 0; border-right: 1px solid var(--grid); border-bottom: 1px solid var(--grid); text-align: left; cursor: pointer; }
+    .legend-btn:nth-child(2n) { border-right: 0; }
+    .legend-btn:nth-last-child(-n+2) { border-bottom: 0; }
+    .legend-btn.active { background: var(--selected-bg); }
+    .l-num { width: 22px; height: 22px; display: inline-flex; align-items: center; justify-content: center; border: 1px solid var(--grid-strong); font-family: var(--font-mono); font-size: 10.5px; font-weight: 700; flex-shrink: 0; }
+    .legend-btn.active .l-num { background: var(--cobalt); border-color: var(--cobalt); color: #FFFFFF; }
+    .l-text { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+    .l-title { font-size: 12.2px; font-weight: 700; }
+    .l-sub { font-family: var(--font-mono); font-size: 10px; color: var(--muted); }
+    .l-role { font-family: var(--font-mono); font-size: 9.8px; font-weight: 700; text-transform: uppercase; color: var(--cobalt-hi); }
+    .inspector { padding: 14px 16px; }
+    .insp-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-bottom: 6px; }
+    .insp-badge { background: var(--cobalt); color: #FFFFFF; font-family: var(--font-mono); font-size: 10px; font-weight: 700; padding: 2px 7px; }
+    .insp-path { margin-left: auto; font-family: var(--font-mono); font-size: 10.8px; color: var(--cobalt-hi); border: 1px solid var(--grid); background: var(--paper); padding: 2px 7px; }
+    .insp-title { font-size: 15px; font-weight: 700; margin-bottom: 4px; }
+    .card-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+    .card { border: 1px solid var(--grid); background: var(--surface); padding: 14px; }
+    .card-k { font-family: var(--font-mono); font-size: 9.8px; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; color: var(--cobalt-hi); margin-bottom: 4px; }
+    .card h3 { font-size: 14px; margin-bottom: 5px; }
+    .card p { font-size: 12.6px; color: var(--muted); }
+    .cmd-list { display: flex; flex-direction: column; gap: 8px; }
+    .cmd-row { display: flex; align-items: center; gap: 10px; border: 1px solid var(--grid); background: var(--surface); padding: 8px 10px; }
+    .cmd-row code { flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; font-family: var(--font-mono); font-size: 11.4px; }
+    .cmd-tag { font-family: var(--font-mono); font-size: 9.6px; font-weight: 700; text-transform: uppercase; color: var(--cobalt-hi); width: 70px; flex-shrink: 0; }
+    .btn-copy { font-family: var(--font-mono); font-size: 10px; font-weight: 700; text-transform: uppercase; border: 1px solid var(--grid-strong); background: var(--paper); color: var(--ink); padding: 4px 8px; cursor: pointer; }
+    .btn-copy.copied { background: var(--green); border-color: var(--green); color: var(--green-text); }
+    code { font-family: var(--font-mono); font-size: 11.4px; }
+    .footer { padding: 18px 32px; font-family: var(--font-mono); font-size: 10.5px; color: var(--muted); display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+    @media (max-width: 900px) { .shell { grid-template-columns: minmax(0, 1fr); } .sidebar { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--grid); } .toc { flex-direction: row; flex-wrap: wrap; margin-bottom: 12px; } .card-grid, .legend-grid { grid-template-columns: minmax(0, 1fr); } .legend-btn { border-right: 0 !important; } .cover, .section, .footer { padding-inline: 18px; } .insp-path { margin-left: 0; } }
+    @media print { html, html[data-theme="dark"] { --paper: #FFFFFF; --surface: #FFFFFF; --tint: #F7F7F4; --ink: #141517; --muted: #5A5E66; --grid: #D4D4CE; --cobalt-hi: #2F52E0; --selected-bg: #EEF2FF; --iso-top: #FFFFFF; --iso-stroke: #141517; } .shell { grid-template-columns: 1fr; } .sidebar { display: none; } }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="sb-brand"><span class="sb-swatch"></span><div class="sb-brand-text">Obsidian Toolkit<br />User Manual</div></div>
+      <div class="sb-label">Contents</div>
+      <ul class="toc">
+        <li><a href="#sec-01" class="active"><span class="toc-num">01</span>Architecture</a></li>
+        <li><a href="#sec-02"><span class="toc-num">02</span>Quick Start</a></li>
+        <li><a href="#sec-03"><span class="toc-num">03</span>CLI Commands</a></li>
+        <li><a href="#sec-04"><span class="toc-num">04</span>Troubleshoot</a></li>
+      </ul>
+      <div class="sb-meta">
+        <div class="sb-kv"><div><strong>DOC</strong> OT-MANUAL-01</div><div><strong>VER</strong> V1.1.0 · 03-01-2027</div><div><strong>MODE</strong> OFFLINE / FILE://</div></div>
+        <button class="btn-side" id="themeBtn" type="button">Light mode</button>
+        <button class="btn-side" onclick="window.print()" type="button">Print / Save PDF</button>
+      </div>
+    </aside>
+    <main>
+      <header class="cover">
+        <div class="cover-meta"><span class="cover-tag">USER MANUAL // V1.1.0</span><span>03-01-2027</span><span>WINDOWS POWERSHELL</span></div>
+        <h1 class="cover-title">Obsidian Toolkit</h1>
+        <p class="cover-sub">Convert files to Markdown, back up your vault to GitHub, and audit vault health on Windows 10 and 11 with no extra Obsidian plugins.</p>
+        <div class="opz-strip">
+          <button class="opz-key" type="button" data-copy="powershell -NoProfile -ExecutionPolicy Bypass -File .\obsidian-tools.ps1 status"><span class="opz-dot"></span><span>status</span></button>
+          <span class="opz-sep">→</span>
+          <button class="opz-key" type="button" data-copy="powershell -NoProfile -ExecutionPolicy Bypass -File .\obsidian-tools.ps1 check -Vault &quot;My Vault&quot;"><span class="opz-dot"></span><span>check</span></button>
+          <span class="opz-sep">→</span>
+          <button class="opz-key" type="button" data-copy="powershell -NoProfile -ExecutionPolicy Bypass -File .\obsidian-tools.ps1 sync -Vault &quot;My Vault&quot;"><span class="opz-dot"></span><span>sync</span></button>
+        </div>
+      </header>
+
+      <section class="section" id="sec-01">
+        <div class="sec-head"><div><div class="sec-kicker">Section 01 // Interactive Schematic</div><h2 class="sec-title">4-Stage Automation Flow</h2></div><span class="sec-hint">Click callout 1–4 or any legend row</span></div>
+        <div class="panel" id="schematic" tabindex="0">
+          <div class="svg-wrap">
+            <svg viewBox="0 0 840 160" role="img" aria-label="Interactive Obsidian Toolkit schematic">
+              <line x1="202" y1="80" x2="226" y2="80" class="bp-wire" /><polygon points="226,80 219,76 219,84" class="bp-arrow" />
+              <line x1="408" y1="80" x2="432" y2="80" class="bp-wire" /><polygon points="432,80 425,76 425,84" class="bp-arrow" />
+              <line x1="614" y1="80" x2="638" y2="80" class="bp-wire" /><polygon points="638,80 631,76 631,84" class="bp-arrow" />
+              <g class="bp-node active" data-id="1"><rect x="20" y="38" width="182" height="84" class="bp-box" /><circle cx="40" cy="58" r="10" class="bp-circle" /><text x="40" y="62" text-anchor="middle" class="bp-num">1</text><text x="56" y="62" class="bp-label">Common Module</text><text x="32" y="86" class="bp-sub">Vault discovery · JSON</text><text x="32" y="102" class="bp-sub">ObsidianTools.Common</text></g>
+              <g class="bp-node" data-id="2"><rect x="226" y="38" width="182" height="84" class="bp-box" /><circle cx="246" cy="58" r="10" class="bp-circle" /><text x="246" y="62" text-anchor="middle" class="bp-num">2</text><text x="262" y="62" class="bp-label">MarkItDown</text><text x="238" y="86" class="bp-sub">120s timeout · atomic</text><text x="238" y="102" class="bp-sub">convert-to-markdown</text></g>
+              <g class="bp-node" data-id="3"><rect x="432" y="38" width="182" height="84" class="bp-box" /><circle cx="452" cy="58" r="10" class="bp-circle" /><text x="452" y="62" text-anchor="middle" class="bp-num">3</text><text x="468" y="62" class="bp-label">Git Sync Gate</text><text x="444" y="86" class="bp-sub">Secret scan · conflict</text><text x="444" y="102" class="bp-sub">sync-vault-github.ps1</text></g>
+              <g class="bp-node" data-id="4"><rect x="638" y="38" width="182" height="84" class="bp-box" /><circle cx="658" cy="58" r="10" class="bp-circle" /><text x="658" y="62" text-anchor="middle" class="bp-num">4</text><text x="674" y="62" class="bp-label">Health Audit</text><text x="650" y="86" class="bp-sub">Cycle guard · backup ZIP</text><text x="650" y="102" class="bp-sub">Test-VaultHealth.ps1</text></g>
+            </svg>
+          </div>
+          <div class="legend-grid" id="legendGrid"></div>
+          <div class="inspector">
+            <div class="insp-head"><span class="insp-badge" id="inspBadge">STAGE 01</span><span class="insp-path" id="inspPath">lib/ObsidianTools.Common.psm1</span></div>
+            <div class="insp-title" id="inspTitle">Common Module</div>
+            <p id="inspBody">Finds vaults, validates JSON config with strict bounds, checks Git ref names, and handles apostrophes or literal brackets safely.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="sec-02">
+        <div class="sec-head"><div><div class="sec-kicker">Section 02 // Setup</div><h2 class="sec-title">Quick Start</h2></div><span class="sec-hint">User-scoped · No admin rights</span></div>
+        <div class="card-grid">
+          <div class="card"><div class="card-k">Installer</div><h3>Setup.exe</h3><p>Installs to <code>%LOCALAPPDATA%\Programs\Obsidian-Toolkit</code> and adds Start Menu shortcuts including this manual.</p></div>
+          <div class="card"><div class="card-k">Portable ZIP</div><h3>Start-Setup.cmd</h3><p>Right-click the downloaded ZIP → Properties → Unblock, extract permanently, and run <code>Start-Setup.cmd</code>.</p></div>
+          <div class="card"><div class="card-k">Optional Shim</div><h3>otw Command</h3><p>Run <code>obsidian-tools.ps1 install-shim</code> to add <code>otw</code> to your user PATH with no admin rights.</p></div>
+        </div>
+      </section>
+
+      <section class="section" id="sec-03">
+        <div class="sec-head"><div><div class="sec-kicker">Section 03 // CLI</div><h2 class="sec-title">Common Commands</h2></div><span class="sec-hint">Click Copy on any row</span></div>
+        <div class="cmd-list">
+          <div class="cmd-row"><span class="cmd-tag">Status</span><code>powershell -NoProfile -ExecutionPolicy Bypass -File .\obsidian-tools.ps1 status</code><button class="btn-copy" type="button" data-copy="powershell -NoProfile -ExecutionPolicy Bypass -File .\obsidian-tools.ps1 status">Copy</button></div>
+          <div class="cmd-row"><span class="cmd-tag">Check</span><code>powershell -NoProfile -ExecutionPolicy Bypass -File .\obsidian-tools.ps1 check -Vault "My Vault"</code><button class="btn-copy" type="button" data-copy="powershell -NoProfile -ExecutionPolicy Bypass -File .\obsidian-tools.ps1 check -Vault &quot;My Vault&quot;">Copy</button></div>
+          <div class="cmd-row"><span class="cmd-tag">Sync</span><code>powershell -NoProfile -ExecutionPolicy Bypass -File .\obsidian-tools.ps1 sync -Vault "My Vault"</code><button class="btn-copy" type="button" data-copy="powershell -NoProfile -ExecutionPolicy Bypass -File .\obsidian-tools.ps1 sync -Vault &quot;My Vault&quot;">Copy</button></div>
+          <div class="cmd-row"><span class="cmd-tag">Tests</span><code>powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1</code><button class="btn-copy" type="button" data-copy="powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1">Copy</button></div>
+        </div>
+      </section>
+
+      <section class="section" id="sec-04">
+        <div class="sec-head"><div><div class="sec-kicker">Section 04 // Recovery</div><h2 class="sec-title">Troubleshooting &amp; Uninstall</h2></div></div>
+        <div class="card-grid">
+          <div class="card"><div class="card-k">SmartScreen</div><h3>Unsigned installer</h3><p>Click <strong>More info</strong> → <strong>Run anyway</strong> for the open-source installer. Unblock downloaded ZIPs before extracting.</p></div>
+          <div class="card"><div class="card-k">Offline Sync</div><h3>Skipped status</h3><p>Temporary offline runs return <code>Skipped</code> instead of inflating failure counters.</p></div>
+          <div class="card"><div class="card-k">Uninstall</div><h3>Clean removal</h3><p>Remove from Windows Settings → Installed apps to clean up the Explorer menu, hourly task, and <code>otw</code> shim.</p></div>
+        </div>
+      </section>
+      <footer class="footer"><span>Built by lilbordyyy · MIT License</span><span>Works offline · Zero extra Obsidian plugins</span></footer>
+    </main>
+  </div>
+  <script>
+    (function () {
+      const stages = [
+        { id: 1, title: 'Common Module', sub: 'PS 5.1 / 7+ helpers', role: 'Core', path: 'lib/ObsidianTools.Common.psm1', detail: 'Finds vaults, validates JSON config with strict bounds, checks Git ref names, and handles apostrophes or literal brackets safely.' },
+        { id: 2, title: 'MarkItDown Convert', sub: '120s timeout · atomic write', role: 'Convert', path: 'markitdown-explorer/convert-to-markdown.ps1', detail: 'Reserves output filenames atomically, runs markitdown with a 120-second timeout, and deletes partial outputs on failure.' },
+        { id: 3, title: 'Secret-Gated Git Sync', sub: 'Porcelain v2 · conflict copy', role: 'Backup', path: 'obsidian-github-sync/sync-vault-github.ps1', detail: 'Scans staged files (including UTF-16LE/BE up to 5 MB) for secrets, blocks parent Git repos, and returns Skipped when offline.' },
+        { id: 4, title: 'Vault Health Audit', sub: 'Test & Repair-VaultHealth', role: 'Audit', path: 'vault-health-check/Test-VaultHealth.ps1', detail: 'Runs one pruned .NET DirectoryInfo walk with junction-cycle guards. Repair previews edits and writes a fail-closed backup ZIP.' }
+      ];
+      let activeId = 1;
+      const grid = document.getElementById('legendGrid');
+      stages.forEach(function (s) {
+        const b = document.createElement('button');
+        b.type = 'button'; b.className = 'legend-btn' + (s.id === 1 ? ' active' : ''); b.setAttribute('data-id', String(s.id));
+        b.innerHTML = '<span class="l-num">' + s.id + '</span><span class="l-text"><span class="l-title">' + s.title + '</span><span class="l-sub">' + s.sub + '</span></span><span class="l-role">' + s.role + '</span>';
+        b.addEventListener('click', function () { select(s.id); });
+        grid.appendChild(b);
+      });
+      function select(id) {
+        const s = stages.find(function (x) { return x.id === id; }); if (!s) return; activeId = id;
+        document.querySelectorAll('[data-id]').forEach(function (el) { el.classList.toggle('active', Number(el.getAttribute('data-id')) === id); });
+        document.getElementById('inspBadge').textContent = 'STAGE 0' + s.id;
+        document.getElementById('inspPath').textContent = s.path;
+        document.getElementById('inspTitle').textContent = s.title;
+        document.getElementById('inspBody').textContent = s.detail;
+      }
+      document.querySelectorAll('.bp-node').forEach(function (n) { n.addEventListener('click', function () { select(Number(n.getAttribute('data-id'))); }); });
+      document.getElementById('schematic').addEventListener('keydown', function (e) {
+        if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+        const i = stages.findIndex(function (s) { return s.id === activeId; });
+        select(stages[e.key === 'ArrowRight' ? (i + 1) % stages.length : (i - 1 + stages.length) % stages.length].id);
+      });
+      document.querySelectorAll('[data-copy]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          const text = btn.getAttribute('data-copy') || '';
+          const orig = btn.innerHTML;
+          const ok = function () { btn.classList.add('copied'); if (btn.classList.contains('btn-copy')) btn.textContent = 'Copied'; setTimeout(function () { btn.classList.remove('copied'); btn.innerHTML = orig; }, 1100); };
+          if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(ok).catch(ok); else ok();
+        });
+      });
+      const root = document.documentElement, themeBtn = document.getElementById('themeBtn');
+      const saved = localStorage.getItem('ot-manual-theme'); if (saved === 'light' || saved === 'dark') root.setAttribute('data-theme', saved);
+      const sync = function () { themeBtn.textContent = root.getAttribute('data-theme') === 'dark' ? 'Light mode' : 'Dark mode'; }; sync();
+      themeBtn.addEventListener('click', function () { const n = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark'; root.setAttribute('data-theme', n); localStorage.setItem('ot-manual-theme', n); sync(); });
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 180" width="880" height="180" role="img" aria-label="Obsidian-Toolkit four-stage automation schematic (dark theme)">
+  <style>
+    .bg { fill: #0D1117; }
+    .frame { fill: none; stroke: #30363D; stroke-width: 1; }
+    .hdr { fill: #161B22; stroke: #30363D; stroke-width: 1; }
+    .kicker { fill: #6B8AFF; font-family: 'Cascadia Mono', Consolas, monospace; font-size: 10px; font-weight: 700; letter-spacing: 0.12em; }
+    .title { fill: #E6EDF3; font-family: 'Google Sans', 'Segoe UI', system-ui, sans-serif; font-size: 13px; font-weight: 700; }
+    .meta { fill: #8B949E; font-family: 'Cascadia Mono', Consolas, monospace; font-size: 10px; }
+    .box { fill: #161B22; stroke: #7D8590; stroke-width: 1.2; }
+    .badge { fill: #2F52E0; stroke: #6B8AFF; stroke-width: 1; }
+    .badge-txt { fill: #FFFFFF; font-family: 'Cascadia Mono', Consolas, monospace; font-size: 10.5px; font-weight: 700; }
+    .label { fill: #E6EDF3; font-family: 'Google Sans', 'Segoe UI', system-ui, sans-serif; font-size: 12px; font-weight: 700; }
+    .sub { fill: #8B949E; font-family: 'Cascadia Mono', Consolas, monospace; font-size: 9.8px; }
+    .wire { fill: none; stroke: #7D8590; stroke-width: 1.15; stroke-dasharray: 4 3; }
+    .arrow { fill: #7D8590; }
+  </style>
+  <rect width="880" height="180" class="bg" />
+  <rect x="0.5" y="0.5" width="879" height="179" class="frame" />
+  <rect x="0.5" y="0.5" width="879" height="42" class="hdr" />
+  <rect x="18" y="14" width="12" height="12" fill="#2F52E0" />
+  <text x="38" y="24" class="title">Obsidian Toolkit Automation Schematic</text>
+  <text x="315" y="24" class="kicker">4 STAGES // PS 5.1 &amp; 7+</text>
+  <text x="860" y="24" text-anchor="end" class="meta">V1.1.0</text>
+  <line x1="212" y1="112" x2="236" y2="112" class="wire" /><polygon points="236,112 229,108 229,116" class="arrow" />
+  <line x1="428" y1="112" x2="452" y2="112" class="wire" /><polygon points="452,112 445,108 445,116" class="arrow" />
+  <line x1="644" y1="112" x2="668" y2="112" class="wire" /><polygon points="668,112 661,108 661,116" class="arrow" />
+  <rect x="20" y="68" width="192" height="88" class="box" /><circle cx="40" cy="88" r="10" class="badge" /><text x="40" y="92" text-anchor="middle" class="badge-txt">1</text><text x="56" y="92" class="label">Common Module</text><text x="32" y="118" class="sub">Vault discovery · JSON</text><text x="32" y="135" class="sub">ObsidianTools.Common</text>
+  <rect x="236" y="68" width="192" height="88" class="box" /><circle cx="256" cy="88" r="10" class="badge" /><text x="256" y="92" text-anchor="middle" class="badge-txt">2</text><text x="272" y="92" class="label">MarkItDown</text><text x="248" y="118" class="sub">120s timeout · atomic</text><text x="248" y="135" class="sub">convert-to-markdown</text>
+  <rect x="452" y="68" width="192" height="88" class="box" /><circle cx="472" cy="88" r="10" class="badge" /><text x="472" y="92" text-anchor="middle" class="badge-txt">3</text><text x="488" y="92" class="label">Git Sync Gate</text><text x="464" y="118" class="sub">Secret scan · conflict</text><text x="464" y="135" class="sub">sync-vault-github.ps1</text>
+  <rect x="668" y="68" width="192" height="88" class="box" /><circle cx="688" cy="88" r="10" class="badge" /><text x="688" y="92" text-anchor="middle" class="badge-txt">4</text><text x="704" y="92" class="label">Health Audit</text><text x="680" y="118" class="sub">Cycle guard · backup ZIP</text><text x="680" y="135" class="sub">Test-VaultHealth.ps1</text>
+</svg>

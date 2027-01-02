@@ -43,6 +43,7 @@ Source: "..\Start-Setup.cmd"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\setup.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\obsidian-tools.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\docs\manual.html"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\lib\*"; DestDir: "{app}\lib"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\markitdown-explorer\*"; DestDir: "{app}\markitdown-explorer"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -51,6 +52,7 @@ Source: "..\vault-health-check\*"; DestDir: "{app}\vault-health-check"; Flags: i
 
 [Icons]
 Name: "{userprograms}\Obsidian Toolkit\Obsidian Toolkit"; Filename: "{app}\Start-Setup.cmd"; WorkingDir: "{app}"; Comment: "Open Obsidian Toolkit setup menu"
+Name: "{userprograms}\Obsidian Toolkit\User Manual"; Filename: "{app}\docs\manual.html"; Comment: "Open offline Obsidian Toolkit user manual"
 Name: "{userprograms}\Obsidian Toolkit\Uninstall Obsidian Toolkit"; Filename: "{uninstallexe}"
 Name: "{userdesktop}\Obsidian Toolkit"; Filename: "{app}\Start-Setup.cmd"; WorkingDir: "{app}"; Comment: "Open Obsidian Toolkit setup menu"; Tasks: desktopicon
 
