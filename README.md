@@ -14,7 +14,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-FF453A?style=flat&amp;labelColor=0D1117" alt="License: MIT"></a>
 </p>
 
-<p><a href="#quick-start">Quick Start</a> · <a href="#highlights">Highlights</a> · <a href="#faq">FAQ</a> · <a href="https://lilbordyyy.github.io/dev-docs/projects/obsidian-toolkit/">Dev Docs</a> · <a href="https://github.com/lilbordyyy/Obsidian-Toolkit/releases">Releases</a></p>
+<p><a href="#quick-start">Quick Start</a> · <a href="#highlights">Highlights</a> · <a href="#faq">FAQ</a> · <a href="https://lilbordyyy.github.io/docs/projects/obsidian-toolkit/">Docs</a> · <a href="https://github.com/lilbordyyy/Obsidian-Toolkit/releases">Releases</a></p>
 
 </div>
 
@@ -110,7 +110,7 @@ Open **Windows Settings -> Installed apps** and uninstall **Obsidian Toolkit**. 
 | `3` | Git Sync Gate | Porcelain v2 status, secret scan, parent-repo block, and offline `Skipped` state. | `obsidian-github-sync/sync-vault-github.ps1` |
 | `4` | Health Audit | Cycle-guarded vault walk, preview-first repair, and fail-closed backup ZIP. | `vault-health-check/Test-VaultHealth.ps1` |
 
-Explore the [interactive schematic on dev-docs](https://lilbordyyy.github.io/dev-docs/projects/obsidian-toolkit/vault-automation/) or open the offline [User Manual](docs/manual.html).
+Explore the [interactive schematic on Docs](https://lilbordyyy.github.io/docs/projects/obsidian-toolkit/vault-automation/) or open the offline [User Manual](docs/manual.html).
 
 </details>
 
