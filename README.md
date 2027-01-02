@@ -37,7 +37,7 @@ PowerShell scripts I wrote to handle boring Obsidian vault chores on Windows 10 
 ## Quick Start
 
 1. Open [Releases](https://github.com/lilbordyyy/Obsidian-Toolkit/releases) and download **`Obsidian-Toolkit-vX.Y.Z-Setup.exe`** under **Assets**.
-2. Run the installer. It installs under `%LOCALAPPDATA%\Programs\Obsidian-Toolkit` with no admin rights, adds a **Start Menu** shortcut, and opens the setup menu when finished.
+2. Run the installer. It installs under `%LOCALAPPDATA%\Programs\Obsidian-Toolkit` with no admin rights, adds **Start Menu** shortcuts (including the offline **User Manual**), and opens the setup menu when finished.
 3. Uninstall anytime from **Windows Settings -> Installed apps** (automatically removes the Explorer menu, hourly sync task, and `otw` shim).
 
 > [!NOTE]
@@ -91,6 +91,26 @@ The installer `.exe` and scripts are open source and not digitally signed, so Wi
 
 **How do I undo or remove it?**<br>
 Open **Windows Settings -> Installed apps** and uninstall **Obsidian Toolkit**. If you used the portable ZIP, open `Start-Setup.cmd`, pick the **Uninstall** option for each tool you enabled, and delete the folder.
+
+</details>
+
+<details>
+<summary><strong>Architecture &amp; Pipeline</strong></summary>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/architecture-light.svg">
+  <img src="docs/architecture-dark.svg" width="880" alt="Obsidian Toolkit four-stage automation schematic">
+</picture>
+
+| # | Stage | What it does | Module |
+| :--- | :--- | :--- | :--- |
+| `1` | Common Module | Vault discovery, JSON validation, Git ref checks, and safe path helpers. | `lib/ObsidianTools.Common.psm1` |
+| `2` | MarkItDown | Atomic output reservation, 120s timeout, and cleanup on failure. | `markitdown-explorer/convert-to-markdown.ps1` |
+| `3` | Git Sync Gate | Porcelain v2 status, secret scan, parent-repo block, and offline `Skipped` state. | `obsidian-github-sync/sync-vault-github.ps1` |
+| `4` | Health Audit | Cycle-guarded vault walk, preview-first repair, and fail-closed backup ZIP. | `vault-health-check/Test-VaultHealth.ps1` |
+
+Explore the [interactive schematic on dev-docs](https://lilbordyyy.github.io/dev-docs/projects/obsidian-toolkit/vault-automation/) or open the offline [User Manual](docs/manual.html).
 
 </details>
 
